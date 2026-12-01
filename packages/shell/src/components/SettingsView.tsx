@@ -33,7 +33,7 @@ const SECTIONS: { id: SectionId; title: string; hint: string; keywords: string }
   { id: "region", title: "Region and language", hint: "Locale, translations & formats", keywords: "region language locale translate translation currency date time clock units metric imperial flag country" },
   { id: "ocr", title: "OCR", hint: "Text recognition engine", keywords: "ocr scan tesseract unlimited baidu model ai text recognition engine download" },
   { id: "translate", title: "Translate", hint: "Local model & Google API key", keywords: "translate translation google cloud api key qwen local model language" },
-  { id: "accessibility", title: "Accessibility", hint: "Theme, motion & text", keywords: "theme dark light oled system motion animation text size contrast" },
+  { id: "accessibility", title: "Accessibility", hint: "Theme, motion & text", keywords: "theme dark light oled system pages invert night motion animation text size contrast" },
   { id: "about", title: "About", hint: "Version, engines & licenses", keywords: "version engine pdfium license credits" },
 ];
 
@@ -551,6 +551,12 @@ function AccessibilitySection() {
         <Toggle on={prefs.oledDark} onChange={prefs.setOledDark} />
       </Row>
       <Row
+        title="Pages follow the theme"
+        description="Shows PDF pages dark in the dark theme, and black in OLED mode. Light and System follow along. Printing and saved files are unchanged."
+      >
+        <Toggle on={prefs.themedPages} onChange={prefs.setThemedPages} />
+      </Row>
+      <Row
         title="Reduce motion"
         description="Turns off sidebar and panel animations."
       >
@@ -595,6 +601,36 @@ const ENGINES: Engine[] = [
 
 /** What shipped in the running version — shown under About → TelosPDF. */
 const CHANGELOG: string[] = [
+  "TelosPDF opens faster: there is no splash screen, the window appears as soon as it's ready, and nothing waits on the network.",
+  "Updates are checked at most once a day, in the background. A new version downloads quietly, and the Update button restarts into it.",
+  "Edit PDF text has a formatting bar: font, size, bold, italic, underline, alignment and colour — when adding text and when editing it.",
+  "Add text opens a box where you click and types in the font and size of the nearest text on the page, in black.",
+  "Filling in a form's grey placeholder text (\"Bank Name\", \"Date\"…) selects it so typing replaces it, and the answer comes out black in the form's own font. Lines the font can't spell use Helvetica, and TelosPDF tells you.",
+  "Applying text edits, deleting, and dropping a dragged object are now near-instant (they could take a second or two on large forms).",
+  "Placed signatures rotate from the handle above them; Shift snaps to 15°. Images in Edit PDF rotate the same way before you place them.",
+  "Click a placed signature, then ⌘C / Ctrl+C and ⌘V / Ctrl+V to copy it — onto the page you're looking at, or offset on the same page. Delete removes the selected one.",
+  "The signature image editor can rotate a sideways photo a quarter turn at a time.",
+  "Fill & Sign: add your signature from an image. The paper is removed automatically, an Erase / Keep brush fixes the rest, and a preview shows it on the page before you place it.",
+  "Placed signatures can be resized by dragging their corner, and removed with their × button, before you save.",
+  "Drawn signatures are smoother, come in blue or black ink, and are trimmed to the ink so they place where you click.",
+  "Edit PDF: new Draw and Image tools. Draw in any colour and width; place an image, then drag to move it or drag a corner to resize it before placing.",
+  "Deleting, moving or editing an object in Edit PDF no longer turns coloured areas black. Only that object changes, and TelosPDF checks the rest of the page is untouched before keeping the edit.",
+  "Images you add keep their transparency and stay small: photos stay JPEG instead of being stored as raw pixels.",
+  "Pinch and Cmd/Ctrl+scroll zoom stay on the point under your cursor and no longer jump when the zoom settles. The zoom buttons keep the middle of the view in place.",
+  "Cmd+P (Ctrl+P on Windows and Linux) opens Print.",
+  "After you print, the queue shows each job live with a progress bar: sending, waiting, printing page by page, then printed, cancelled or failed. A notification tells you when it finishes.",
+  "Sending a print job also opens your system's print queue (Print Center on macOS, the printer queue on Windows).",
+  "New Accessibility setting: \"Pages follow the theme\" shows PDF pages dark in the dark and OLED themes. Printing and saved files are unchanged.",
+  "Settings rows keep their buttons on the same line instead of wrapping below the text.",
+  "With no default printer set, the printer list no longer shows a bogus printer name.",
+  "Double-clicking a PDF now always opens it: password-protected files ask for their password, and .PDF names in capitals work.",
+  "On Windows and Linux, opening another PDF joins the running app instead of starting a second window.",
+  "Drag PDFs onto the window to open them. A \"Drag and drop to open\" hint shows over the document area.",
+  "Compress PDF now shrinks photos and scans. It used to leave these files unchanged.",
+  "Compressed images keep their transparency.",
+  "Remove password now saves the unlocked PDF straight to Documents/TelosPDF.",
+  "Text selection is steadier: highlights follow the words and stay level, dragging across blank space no longer jumps, and a triple-click selects the line.",
+  "Copied text keeps its spaces and line breaks, and pastes as plain text.",
   "Windows now installs just for you — no administrator prompt, and updates apply without the installer reappearing.",
   "The window no longer opens taller than the screen, so it can't hide behind the Windows taskbar.",
   "About has a Check for updates button, which rests for six hours once it confirms you're up to date.",

@@ -60,7 +60,11 @@ export default function MarkupLayer({
       setText({ x: p[0], y: p[1], value: "" });
       return;
     }
-    (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    try {
+      (e.target as HTMLElement).setPointerCapture?.(e.pointerId);
+    } catch {
+      /* not capturable — moves still arrive while over the layer */
+    }
     setStart(p);
     setCur(p);
     if (style.tool === "draw") setInk([p]);

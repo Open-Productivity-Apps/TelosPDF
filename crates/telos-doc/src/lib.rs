@@ -11,6 +11,11 @@ use std::path::{Path, PathBuf};
 
 use lopdf::Document;
 
+mod compress;
+mod content_edit;
+pub use compress::{ImageCompression, compress_to};
+pub use content_edit::{ObjectEdit, image_dimensions};
+
 #[derive(Debug, thiserror::Error)]
 pub enum DocError {
     #[error("failed to load PDF: {0}")]
@@ -39,6 +44,8 @@ pub enum DocError {
     NeedTwoDocuments,
     #[error("no page tree found in the input documents")]
     NoPagesTree,
+    #[error("can't edit this object in place: {0}")]
+    ContentEdit(String),
 }
 
 /// A text (sticky-note) annotation, listed for the Comments panel.
@@ -64,6 +71,7 @@ pub struct Comment {
 }
 
 /// An open PDF document (structural view).
+#[derive(Clone)]
 pub struct TelosDocument {
     path: PathBuf,
     inner: Document,
@@ -449,6 +457,49 @@ impl TelosDocument {
         Ok(())
     }
 
+    /// Delete or move one page object (PDFium's object numbering) by
+    /// splicing only its own operators — the rest of the page keeps its exact
+    /// bytes. Callers must verify against PDFium's object list.
+    pub fn edit_page_object(
+        &mut self,
+        page_index: u32,
+        object_index: u32,
+        edit: ObjectEdit,
+    ) -> Result<(), DocError> {
+        content_edit::edit_object(&mut self.inner, page_index, object_index as usize, edit)
+    }
+
+    /// Draw an image into (x, y, w, h) PDF points (bottom-left origin) on
+    /// top of the page, turned `rotation_deg` clockwise about its centre.
+    /// JPEG stays JPEG; anything with transparency gets a soft mask.
+    pub fn insert_image(
+        &mut self,
+        page_index: u32,
+        rect: (f32, f32, f32, f32),
+        image_bytes: &[u8],
+        rotation_deg: f32,
+    ) -> Result<(), DocError> {
+        let (x, y, w, h) = rect;
+        content_edit::insert_image(
+            &mut self.inner,
+            page_index,
+            (x as f64, y as f64, w as f64, h as f64),
+            image_bytes,
+            rotation_deg as f64,
+        )
+    }
+
+    /// Swap image object `object_index` for new image bytes, keeping its
+    /// place and size; the rest of the page keeps its exact bytes.
+    pub fn replace_image_object(
+        &mut self,
+        page_index: u32,
+        object_index: u32,
+        image_bytes: &[u8],
+    ) -> Result<(), DocError> {
+        content_edit::replace_image(&mut self.inner, page_index, object_index as usize, image_bytes)
+    }
+
     /// Escape hatch for lower layers while the façade API grows.
     pub fn raw(&self) -> &Document {
         &self.inner
@@ -586,17 +637,6 @@ pub fn protect_to(
         }
     }
     doc.save(dest.as_ref())?;
-    Ok(())
-}
-
-/// Structural compression pass: deflate uncompressed streams, drop
-/// unreferenced objects, and save with object/xref streams.
-pub fn compact_to(src: impl AsRef<Path>, dest: impl AsRef<Path>) -> Result<(), DocError> {
-    let mut doc = Document::load(src.as_ref())?;
-    doc.compress();
-    doc.prune_objects();
-    let mut file = std::fs::File::create(dest.as_ref())?;
-    doc.save_modern(&mut file)?;
     Ok(())
 }
 

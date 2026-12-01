@@ -2,7 +2,9 @@
 // · tabbed viewer · right panel · right rail (nav panels + view controls) ·
 // status bar.
 import { useEffect, useState } from "react";
-import { emitTo, listen } from "@tauri-apps/api/event";
+import { listen } from "@tauri-apps/api/event";
+import { getCurrentWebview } from "@tauri-apps/api/webview";
+import { FileDown } from "lucide-react";
 import LeftSidebar from "./components/LeftSidebar";
 import TabStrip from "./components/TabStrip";
 import Viewer from "./components/Viewer";
@@ -12,7 +14,7 @@ import RightRail from "./components/RightRail";
 import SettingsView from "./components/SettingsView";
 import WelcomeView from "./components/WelcomeView";
 import CompareView from "./components/CompareView";
-import { commands, type DocumentInfo } from "./telos";
+import { commands } from "./telos";
 import { LinkConfirmHost } from "./components/LinkConfirm";
 import { t, useLocale } from "./i18n";
 import { LocaleSwitchPrompt } from "./i18n/LocaleSwitchPrompt";
@@ -20,7 +22,15 @@ import { detectRegion, regionDefaults } from "./lib/regionFormat";
 import { usePrefs } from "./prefs";
 import { useActiveDoc, useApp } from "./store";
 import { useUpdate } from "./update";
-import { APP_BUILD, APP_VERSION, AUTO_UPDATE_SPLASH } from "./version";
+import { APP_BUILD, APP_VERSION } from "./version";
+
+const isPdf = (path: string) => path.toLowerCase().endsWith(".pdf");
+
+/** Open a file handed over by the OS (association, argv or drag and drop). */
+const openFromOs = (path: string) => {
+  const app = useApp.getState();
+  app.openPath(path).catch((e) => app.showToast(String(e)));
+};
 
 export default function App() {
   const doc = useActiveDoc();
@@ -36,9 +46,10 @@ export default function App() {
   const reduceMotion = usePrefs((s) => s.reduceMotion);
   const theme = usePrefs((s) => s.theme);
   const oledDark = usePrefs((s) => s.oledDark);
+  const themedPages = usePrefs((s) => s.themedPages);
   const updateAvailable = useUpdate((s) => s.available);
   const installUpdate = useUpdate((s) => s.installUpdate);
-  const checkForUpdate = useUpdate((s) => s.checkForUpdate);
+  const dailyCheck = useUpdate((s) => s.dailyCheck);
   useLocale();
 
 
@@ -127,11 +138,16 @@ export default function App() {
       } else {
         delete document.documentElement.dataset.oled;
       }
+      if (themedPages) {
+        document.documentElement.dataset.themedPages = "true";
+      } else {
+        delete document.documentElement.dataset.themedPages;
+      }
     };
     apply();
     media.addEventListener("change", apply);
     return () => media.removeEventListener("change", apply);
-  }, [theme, oledDark]);
+  }, [theme, oledDark, themedPages]);
 
   const [defaultPrompt, setDefaultPrompt] = useState(false);
   const unlockRequest = useApp((s) => s.unlockRequest);
@@ -149,45 +165,17 @@ export default function App() {
     }
   };
 
-  // Boot handshake: closes the splash, shows the window, adopts any files
-  // the OS opened us with, and keeps listening for more (file association).
+  // Boot handshake: shows the window the moment the UI has mounted, opens
+  // any files the OS launched us with, and keeps listening for more (file
+  // association). Nothing is awaited first — updates are checked later, in
+  // the background, at most once a day.
   useEffect(() => {
-    const addOpened = useApp.getState().addOpened;
     let unlisten: (() => void) | undefined;
-    void listen<DocumentInfo>("open-file", (e) => addOpened(e.payload)).then(
-      (fn) => (unlisten = fn),
-    );
-    // Update check is a named splash step; capped so a slow network can't
-    // hold the app hostage. With AUTO_UPDATE_SPLASH a found update also
-    // downloads itself right here (retried on failure) — the Update button
-    // then only restarts into the new version.
-    void (async () => {
-      const splash = (label: string, pct: number) =>
-        emitTo("splash", "boot-status", { label, pct }).catch(() => {});
-      await splash(t("Checking for updates…"), 88);
-      await Promise.race([
-        checkForUpdate(),
-        new Promise((resolve) => setTimeout(resolve, 2500)),
-      ]);
-      if (AUTO_UPDATE_SPLASH) {
-        for (let attempt = 0; attempt < 3; attempt++) {
-          const upd = useUpdate.getState();
-          if (!upd.available || upd.phase !== "idle") break;
-          await splash(t("Downloading update…"), 90);
-          const staged = await upd.stageUpdate((frac) => {
-            void splash(
-              `${t("Downloading update…")} ${Math.round(frac * 100)}%`,
-              88 + Math.round(frac * 10),
-            );
-          });
-          if (staged) break;
-          await new Promise((resolve) => setTimeout(resolve, 1500));
-        }
-      }
-      return commands.frontendReady();
-    })()
+    void listen<string>("open-path", (e) => openFromOs(e.payload)).then((fn) => (unlisten = fn));
+    void commands
+      .frontendReady()
       .then((pending) => {
-        pending.forEach(addOpened);
+        pending.forEach(openFromOs);
         // Session restore: reopen last session's files (crash recovery),
         // unless the OS handed us files to open instead.
         const prefs = usePrefs.getState();
@@ -198,6 +186,12 @@ export default function App() {
         }
       })
       .catch(() => {});
+    // Daily update check: a few seconds after launch (off the critical path),
+    // then hourly while the app stays open — each run is a no-op until a day
+    // has passed since the last answer.
+    const daily = () => void dailyCheck();
+    const first = setTimeout(daily, 5000);
+    const hourly = setInterval(daily, 60 * 60 * 1000);
     // First run: offer to become the default PDF app.
     if (!usePrefs.getState().defaultHandlerPrompted) {
       void commands
@@ -207,7 +201,41 @@ export default function App() {
         })
         .catch(() => {});
     }
-    return () => unlisten?.();
+    return () => {
+      unlisten?.();
+      clearTimeout(first);
+      clearInterval(hourly);
+    };
+  }, []);
+
+  // PDFs dragged in from the OS: hint over the document area, open on drop.
+  const [dropHint, setDropHint] = useState(false);
+  useEffect(() => {
+    let disposed = false;
+    let unlisten: (() => void) | undefined;
+    void getCurrentWebview()
+      .onDragDropEvent(({ payload }) => {
+        if (payload.type === "enter") {
+          setDropHint(payload.paths.some(isPdf));
+        } else if (payload.type === "leave") {
+          setDropHint(false);
+        } else if (payload.type === "drop") {
+          setDropHint(false);
+          const pdfs = payload.paths.filter(isPdf);
+          pdfs.forEach(openFromOs);
+          if (pdfs.length === 0 && payload.paths.length > 0) {
+            useApp.getState().showToast(t("Only PDF files can be opened."));
+          }
+        }
+      })
+      .then((fn) => {
+        if (disposed) fn();
+        else unlisten = fn;
+      });
+    return () => {
+      disposed = true;
+      unlisten?.();
+    };
   }, []);
 
   const answerDefaultPrompt = (makeDefault: boolean) => {
@@ -272,6 +300,13 @@ export default function App() {
         e.preventDefault();
         const s = useApp.getState();
         void (e.shiftKey ? s.redo() : s.undo());
+        return;
+      }
+      // Cmd/Ctrl+P — Print. Also keeps WebView2 (Windows) from printing the
+      // app's own interface instead of the document.
+      if ((e.metaKey || e.ctrlKey) && key === "p") {
+        e.preventDefault();
+        useApp.getState().requestTool("print");
         return;
       }
       // Cmd/Ctrl+S — Save As (the original file is never overwritten).
@@ -358,6 +393,13 @@ export default function App() {
           )}
         </span>
       </footer>
+
+      {dropHint && (
+        <div className="drop-overlay">
+          <FileDown size={40} strokeWidth={1.5} />
+          <span>{t("Drag and drop to open")}</span>
+        </div>
+      )}
 
       {toast && !ocrProgress && <div className="toast">{toast}</div>}
 

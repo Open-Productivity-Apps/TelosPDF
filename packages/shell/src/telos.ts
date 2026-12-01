@@ -39,10 +39,30 @@ export interface AnnotationEntry {
 /** lopdf object id, serialized as [number, generation]. */
 export type CommentId = [number, number];
 
-export interface TextSegmentEntry {
-  /** [x, y, width, height] in PDF points, origin bottom-left. */
+export interface TextWordEntry {
+  /** [x, y, width, height] in PDF points, origin bottom-left. `y` and
+   *  `height` span the whole line. */
   bounds: [number, number, number, number];
   text: string;
+  /** Which line of the page the word sits on. */
+  line: number;
+}
+
+export type PrintJobState = "queued" | "held" | "printing" | "done" | "cancelled" | "failed";
+
+export interface PrintJobEntry {
+  /** "<printer>-<number>"; cancel takes it back. */
+  id: string;
+  printer: string;
+  /** Document name, where the spooler reports one (Windows). */
+  title: string | null;
+  state: PrintJobState;
+  /** What the spooler or printer says, e.g. "Processing page 3...". */
+  message: string;
+  pagesDone: number | null;
+  pagesTotal: number | null;
+  submittedMs: number | null;
+  when: string;
 }
 
 export interface PageObjectEntry {
@@ -52,6 +72,28 @@ export interface PageObjectEntry {
   /** [x, y, width, height] in PDF points, origin bottom-left. */
   bounds: [number, number, number, number];
   text: string | null;
+  /** How a text run looks (text objects only). */
+  style: { size: number; rgb: [number, number, number]; bold: boolean; italic: boolean; fontName: string } | null;
+}
+
+/** Edit PDF text formatting. `font: "match"` uses the font of text object
+ *  `likeIndex` (the document's own), falling back to Helvetica for lines it
+ *  can't spell. */
+export interface TextStyle {
+  font: "match" | "helvetica" | "times" | "courier";
+  likeIndex: number | null;
+  size: number;
+  rgb: [number, number, number];
+  bold: boolean;
+  italic: boolean;
+  underline: boolean;
+  align: "left" | "center" | "right";
+}
+
+export interface TextResult {
+  info: DocumentInfo;
+  /** Some line used Helvetica: the document's font lacks its characters. */
+  fellBack: boolean;
 }
 
 export interface CommentEntry {
@@ -116,6 +158,12 @@ export const commands = {
     invoke<DocumentInfo>("delete_page_object", { id, pageIndex, objectIndex, title }),
   addTextObject: (id: number, pageIndex: number, x: number, y: number, text: string, fontSize: number, title: string) =>
     invoke<DocumentInfo>("add_text_object", { id, pageIndex, x, y, text, fontSize, title }),
+  /** Styled text whose first baseline starts at (x, y) points. */
+  addStyledText: (id: number, pageIndex: number, x: number, y: number, text: string, style: TextStyle, title: string) =>
+    invoke<TextResult>("add_styled_text", { id, pageIndex, x, y, text, style, title }),
+  /** Replace a text run with restyled text at the same spot. */
+  restyleTextObject: (id: number, pageIndex: number, objectIndex: number, text: string, style: TextStyle, title: string) =>
+    invoke<TextResult>("restyle_text_object", { id, pageIndex, objectIndex, text, style, title }),
   movePageObject: (id: number, pageIndex: number, objectIndex: number, dx: number, dy: number, title: string) =>
     invoke<DocumentInfo>("move_page_object", { id, pageIndex, objectIndex, dx, dy, title }),
   /** Pick a replacement image for an image object. Null if cancelled. */
@@ -151,20 +199,24 @@ export const commands = {
   translateDocument: (id: number, language: string, title: string, engine: "local" | "google", apiKey: string) =>
     invoke<DocumentInfo>("translate_document", { id, language, title, engine, apiKey }),
   listPrinters: () => invoke<{ printers: string[]; default: string | null }>("list_printers"),
+  /** Returns the spooler job id (null where the spooler doesn't report one). */
   printDocument: (
     id: number,
     options: {
       printer: string | null;
+      title: string | null;
       copies: number;
       pages: string | null;
       pageSet: "all" | "odd" | "even";
       sides: "one-sided" | "two-sided-long-edge" | "two-sided-short-edge";
       reverse: boolean;
     },
-  ) => invoke<void>("print_document", { id, options }),
-  printQueue: () =>
-    invoke<{ id: string; printer: string; size: string; when: string }[]>("print_queue"),
+  ) => invoke<{ jobId: string | null; printer: string | null }>("print_document", { id, options }),
+  /** Every job on the spooler, plus how the jobs in `track` ended if they have. */
+  printQueue: (track: string[]) => invoke<PrintJobEntry[]>("print_queue", { track }),
   cancelPrintJob: (jobId: string) => invoke<void>("cancel_print_job", { jobId }),
+  /** Show the OS's own queue window (Print Center / Windows printer queue). */
+  openPrintQueue: (printer: string | null) => invoke<void>("open_print_queue", { printer }),
   /** Start a visual compare: pick two PDFs → session for the Compare tab. */
   startCompare: () =>
     invoke<{ id: number; nameA: string; nameB: string; pages: number } | null>("start_compare"),
@@ -175,8 +227,8 @@ export const commands = {
       "compare_documents",
       { id },
     ),
-  getTextSegments: (id: number, pageIndex: number) =>
-    invoke<TextSegmentEntry[]>("get_text_segments", { id, pageIndex }),
+  getTextWords: (id: number, pageIndex: number) =>
+    invoke<TextWordEntry[]>("get_text_words", { id, pageIndex }),
   /** Pick 2+ PDFs and merge them. Null if cancelled. */
   combineDocuments: () => invoke<DocumentInfo | null>("combine_documents"),
   closeDocument: (id: number) => invoke<void>("close_document", { id }),
@@ -192,9 +244,9 @@ export const commands = {
    * document at it (the modified dot clears). Null if cancelled. */
   saveDocumentAs: (id: number, title: string) =>
     invoke<DocumentInfo | null>("save_document_as", { id, title }),
-  /** Boot handshake: closes splash, shows the window, returns any files
+  /** Boot handshake: shows the window, returns any files
    * the OS asked us to open before the UI was ready. */
-  frontendReady: () => invoke<DocumentInfo[]>("frontend_ready"),
+  frontendReady: () => invoke<string[]>("frontend_ready"),
   isDefaultPdfHandler: () => invoke<boolean>("is_default_pdf_handler"),
   undo: (id: number, title: string) => invoke<DocumentInfo>("undo", { id, title }),
   redo: (id: number, title: string) => invoke<DocumentInfo>("redo", { id, title }),
@@ -209,9 +261,33 @@ export const commands = {
     invoke<FormFieldEntry[]>("get_form_fields", { id, pageIndex }),
   setFormField: (id: number, pageIndex: number, annotationIndex: number, value: string | null, checked: boolean | null, title: string) =>
     invoke<DocumentInfo>("set_form_field", { id, pageIndex, annotationIndex, value, checked, title }),
-  /** Place a PNG (data URL ok) on the page — signatures/stamps. */
-  placeImage: (id: number, pageIndex: number, x: number, y: number, widthPt: number, imageBase64: string, title: string) =>
-    invoke<DocumentInfo>("place_image", { id, pageIndex, x, y, widthPt, imageBase64, title }),
+  /** Place a PNG/JPEG (data URL ok) with its bottom-left at (x, y) points,
+   *  `widthPt` wide (height follows the image's aspect), turned `rotation`
+   *  degrees clockwise about its centre. */
+  placeImage: (
+    id: number,
+    pageIndex: number,
+    x: number,
+    y: number,
+    widthPt: number,
+    imageBase64: string,
+    title: string,
+    rotation = 0,
+  ) => invoke<DocumentInfo>("place_image", { id, pageIndex, x, y, widthPt, imageBase64, rotation, title }),
+  /** Edit PDF → draw an image into (x, y, width, height) points. */
+  insertImage: (
+    id: number,
+    pageIndex: number,
+    x: number,
+    y: number,
+    width: number,
+    height: number,
+    imageBase64: string,
+    title: string,
+    rotation = 0,
+  ) => invoke<DocumentInfo>("insert_image", { id, pageIndex, x, y, width, height, imageBase64, rotation, title }),
+  /** OS image picker → data URL, or null if cancelled. */
+  pickImageData: () => invoke<string | null>("pick_image_data"),
   redactDocument: (id: number, regions: [number, number, number, number, number][], title: string) =>
     invoke<DocumentInfo>("redact_document", { id, regions, title }),
   placeStamp: (id: number, pageIndex: number, x: number, y: number, text: string, fontSize: number, rgb: [number, number, number], title: string) =>
@@ -273,10 +349,15 @@ export const commands = {
   removePassword: (id: number, title: string) =>
     invoke<DocumentInfo>("remove_password", { id, title }),
   /** Compressed copy via Save As. targetDpi null = lossless/structural. */
-  compressDocument: (id: number, targetDpi: number | null, title: string) =>
-    invoke<{ path: string; before: number; after: number; imagesDownsampled: number } | null>(
+  compressDocument: (
+    id: number,
+    targetDpi: number | null,
+    jpegQuality: number | null,
+    title: string,
+  ) =>
+    invoke<{ path: string; before: number; after: number; imagesRecompressed: number } | null>(
       "compress_document",
-      { id, targetDpi, title },
+      { id, targetDpi, jpegQuality, title },
     ),
   searchDocument: (id: number, query: string, matchCase: boolean) =>
     invoke<SearchHitEntry[]>("search_document", { id, query, matchCase }),

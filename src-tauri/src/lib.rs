@@ -16,7 +16,7 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex, OnceLock};
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use tauri::Emitter;
 use tauri::Manager;
 use tauri::http::{Response, StatusCode, header};
@@ -117,9 +117,10 @@ struct DocRegistry {
     docs: HashMap<u32, DocEntry>,
 }
 
-/// Files opened via OS association before the frontend was ready.
-static PENDING_OPENS: LazyLock<Mutex<Vec<DocumentInfo>>> = LazyLock::new(|| Mutex::new(Vec::new()));
-static FRONTEND_READY: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+/// Paths the OS asked us to open before the frontend could take them. `None`
+/// once it has booted — from then on they go out as "open-path" events.
+static PENDING_OPENS: LazyLock<Mutex<Option<Vec<String>>>> =
+    LazyLock::new(|| Mutex::new(Some(Vec::new())));
 
 static REGISTRY: LazyLock<Mutex<DocRegistry>> = LazyLock::new(|| {
     Mutex::new(DocRegistry {
@@ -137,8 +138,34 @@ fn renderer() -> Result<&'static Renderer, String> {
         .map_err(Clone::clone)
 }
 
+/// Tell the macOS scheduler that the user is waiting on this thread (QoS
+/// "user-initiated"), so page renders are prioritised over background work.
+/// Threads from `std::thread::spawn` don't declare a class themselves. A
+/// hint, not core pinning; a no-op elsewhere.
+fn mark_user_initiated() {
+    #[cfg(target_os = "macos")]
+    {
+        // <sys/qos.h>
+        const QOS_CLASS_USER_INITIATED: u32 = 0x19;
+        unsafe extern "C" {
+            fn pthread_set_qos_class_self_np(
+                qos_class: u32,
+                relative_priority: std::ffi::c_int,
+            ) -> std::ffi::c_int;
+        }
+        // SAFETY: only changes the calling thread's scheduling class; on
+        // failure the thread simply keeps the one it had.
+        unsafe {
+            pthread_set_qos_class_self_np(QOS_CLASS_USER_INITIATED, 0);
+        }
+    }
+}
+
 fn work_dir() -> Result<PathBuf, String> {
-    let dir = std::env::temp_dir().join("telospdf-work");
+    // Tests get their own folder: work files are named by document id, so
+    // sharing the app's would overwrite a running app's undo history.
+    let name = if cfg!(test) { "telospdf-work-test" } else { "telospdf-work" };
+    let dir = std::env::temp_dir().join(name);
     std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
     Ok(dir)
 }
@@ -283,6 +310,191 @@ fn mutate_rendered(
     Ok(())
 }
 
+// ── Verified Edit-PDF changes ───────────────────────────────────────────
+//
+// PDFium regenerates a whole content stream when one object in it changes,
+// and can only write RGB/Gray colours: on a CMYK form, deleting one label
+// turned every shaded cell black. So edits that change existing objects
+// try a byte-level splice first (telos-doc), fall back to PDFium, and keep
+// a result only if (1) the object list changed exactly as intended and
+// (2) no pixel changed outside the touched objects. Otherwise the page is
+// left as it was and the user gets an error, never a damaged page.
+
+type Bounds = (f32, f32, f32, f32);
+
+/// How an edit may change the page's object list.
+#[derive(Clone, Copy)]
+enum Expect {
+    /// `index` gone; everything else unchanged.
+    Removed(u32),
+    /// `index` shifted by (dx, dy) points; everything else unchanged.
+    Moved(u32, f32, f32),
+    /// `index` may change; new objects may follow the old ones.
+    Edited(u32),
+    /// `index` gone; new objects may follow the old ones.
+    Replaced(u32),
+    /// Only new objects, after the old ones.
+    Added,
+}
+
+/// Most pixels (of ~1.1M at the 900 px check width) allowed to differ
+/// outside the touched objects. Clean edits measure 0; damage is 10^4+.
+const MAX_STRAY_PIXELS: usize = 24;
+
+fn verify_edit(
+    r: &Renderer,
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    page: u32,
+    expect: Expect,
+) -> Result<(), String> {
+    use std::collections::BTreeMap;
+    let list = |p: &std::path::Path| -> Result<BTreeMap<u32, (String, Bounds)>, String> {
+        Ok(r.page_object_shapes(p, page)
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .map(|o| (o.index, (o.kind, o.bounds)))
+            .collect())
+    };
+    let before = list(src)?;
+    let mut after = list(dest)?;
+    let close = |a: Bounds, b: Bounds, dx: f32, dy: f32| {
+        (a.0 + dx - b.0).abs() < 0.75
+            && (a.1 + dy - b.1).abs() < 0.75
+            && (a.2 - b.2).abs() < 0.75
+            && (a.3 - b.3).abs() < 0.75
+    };
+    let mut regions: Vec<Bounds> = Vec::new();
+    let (target, removes, dx, dy) = match expect {
+        Expect::Removed(i) | Expect::Replaced(i) => (Some(i), true, 0.0, 0.0),
+        Expect::Moved(i, dx, dy) => (Some(i), false, dx, dy),
+        Expect::Edited(i) => (Some(i), false, 0.0, 0.0),
+        Expect::Added => (None, false, 0.0, 0.0),
+    };
+    for (&i, (kind, bounds)) in &before {
+        if Some(i) == target {
+            regions.push(*bounds);
+            if !removes {
+                if let Some((k2, b2)) = after.remove(&i) {
+                    let ok = match expect {
+                        Expect::Moved(..) => *kind == k2 && close(*bounds, b2, dx, dy),
+                        _ => *kind == k2,
+                    };
+                    if !ok {
+                        return Err(format!("object {i} changed unexpectedly"));
+                    }
+                    regions.push(b2);
+                } else if matches!(expect, Expect::Moved(..)) {
+                    return Err(format!("object {i} vanished"));
+                }
+            }
+            continue;
+        }
+        let j = match target {
+            Some(t) if removes && i > t => i - 1,
+            _ => i,
+        };
+        match after.remove(&j) {
+            Some((k2, b2)) if *kind == k2 && close(*bounds, b2, 0.0, 0.0) => {}
+            _ => return Err(format!("object {i} changed unexpectedly")),
+        }
+    }
+    // Whatever is left must be new objects appended after the old ones.
+    let first_new = before.keys().next_back().map_or(0, |k| k + 1) - u32::from(removes && target.is_some());
+    let may_add = matches!(expect, Expect::Edited(_) | Expect::Replaced(_) | Expect::Added);
+    for (i, (_, b)) in after {
+        if !may_add || i < first_new {
+            return Err(format!("unexpected object {i}"));
+        }
+        regions.push(b);
+    }
+    let stray = r
+        .pixels_changed_outside(src, dest, page, &regions)
+        .map_err(|e| e.to_string())?;
+    if stray > MAX_STRAY_PIXELS {
+        return Err(format!("{stray} pixels changed elsewhere on the page"));
+    }
+    Ok(())
+}
+
+/// Current work file and the path the next state will be written to.
+fn next_work_paths(id: u32) -> Result<(PathBuf, PathBuf), String> {
+    let reg = REGISTRY.lock().unwrap();
+    let entry = reg.docs.get(&id).ok_or("unknown document")?;
+    let dest = work_dir()?.join(format!("{id}-{}.pdf", entry.rev + 1));
+    Ok((entry.work().clone(), dest))
+}
+
+/// A private copy of the structural model (lopdf), for an attempt that may
+/// be thrown away.
+fn model_copy(id: u32) -> Result<TelosDocument, String> {
+    let mut reg = REGISTRY.lock().unwrap();
+    let entry = reg.docs.get_mut(&id).ok_or("unknown document")?;
+    Ok(entry.ensure_model()?.clone())
+}
+
+/// Write `dest` with `run`, keep it only if it verifies. A rejected attempt
+/// leaves no file and no cached render behind (the next attempt reuses the
+/// name).
+fn attempt(
+    r: &Renderer,
+    src: &std::path::Path,
+    dest: &std::path::Path,
+    page: u32,
+    expect: Expect,
+    run: impl FnOnce(&std::path::Path) -> Result<(), String>,
+) -> Result<(), String> {
+    let result = run(dest).and_then(|()| verify_edit(r, src, dest, page, expect));
+    if let Err(e) = &result {
+        eprintln!("edit attempt rejected: {e}");
+        r.forget(dest);
+        let _ = std::fs::remove_file(dest);
+    }
+    result
+}
+
+fn commit_work(id: u32, dest: PathBuf) -> Result<(), String> {
+    let mut reg = REGISTRY.lock().unwrap();
+    reg.docs.get_mut(&id).ok_or("unknown document")?.push_state(dest);
+    Ok(())
+}
+
+/// Splice with lopdf; if that can't be verified, let PDFium try; if neither
+/// verifies, change nothing.
+fn verified_edit(
+    id: u32,
+    page: u32,
+    expect: Expect,
+    splice: impl FnOnce(&mut TelosDocument) -> Result<(), telos_core::doc::DocError>,
+    pdfium: impl FnOnce(&Renderer, &std::path::Path, &std::path::Path) -> Result<(), String>,
+    refusal: &str,
+) -> Result<(), String> {
+    let r = renderer()?;
+    let (src, dest) = next_work_paths(id)?;
+    let spliced = attempt(r, &src, &dest, page, expect, |dest| {
+        let mut doc = model_copy(id)?;
+        splice(&mut doc).map_err(|e| e.to_string())?;
+        doc.save_to(dest).map_err(|e| e.to_string())
+    });
+    if spliced.is_err() {
+        attempt(r, &src, &dest, page, expect, |dest| pdfium(r, &src, dest))
+            .map_err(|_| refusal.to_string())?;
+    }
+    commit_work(id, dest)
+}
+
+/// `data:image/…;base64,` URL or bare base64 → bytes.
+fn decode_image_data(data: &str) -> Result<Vec<u8>, String> {
+    use base64::Engine;
+    let b64 = match data.find("base64,") {
+        Some(i) if data.starts_with("data:") => &data[i + 7..],
+        _ => data,
+    };
+    base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .map_err(|e| format!("bad image data: {e}"))
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct PageObjectEntry {
@@ -291,6 +503,17 @@ struct PageObjectEntry {
     /// (x, y, width, height) in PDF points, origin bottom-left.
     bounds: (f32, f32, f32, f32),
     text: Option<String>,
+    style: Option<TextStyleEntry>,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextStyleEntry {
+    size: f32,
+    rgb: (u8, u8, u8),
+    bold: bool,
+    italic: bool,
+    font_name: String,
 }
 
 #[tauri::command]
@@ -309,6 +532,13 @@ async fn get_page_objects(id: u32, page_index: u32) -> Result<Vec<PageObjectEntr
             kind: o.kind,
             bounds: o.bounds,
             text: o.text,
+            style: o.style.map(|s| TextStyleEntry {
+                size: s.size,
+                rgb: s.rgb,
+                bold: s.bold,
+                italic: s.italic,
+                font_name: s.font_name,
+            }),
         })
         .collect())
 }
@@ -321,11 +551,165 @@ async fn edit_text_object(
     text: String,
     title: String,
 ) -> Result<DocumentInfo, String> {
-    mutate_rendered(id, |r, src, dest| {
-        r.edit_text_object(src, page_index, object_index, &text, dest)
-            .map_err(|e| e.to_string())
-    })?;
+    let r = renderer()?;
+    let (src, dest) = next_work_paths(id)?;
+    // 1. Add new runs copying the old one's font, size, matrix and colour
+    //    (PDFium appends a new stream, leaving the rest alone), then splice
+    //    the old run out. Fast, and safe on any page.
+    let cleaned = text.replace('\r', "");
+    let lines: Vec<&str> = cleaned.split('\n').map(str::trim_end).collect();
+    let staged = dest.with_extension("stage.pdf");
+    let copied = attempt(r, &src, &dest, page_index, Expect::Replaced(object_index), |dest| {
+        r.add_text_like(&src, page_index, object_index, &lines, &staged)
+            .map_err(|e| e.to_string())?;
+        splice_out(&staged, page_index, object_index, dest)
+    });
+    r.forget(&staged);
+    let _ = std::fs::remove_file(&staged);
+    if copied.is_err() {
+        // 2. PDFium rewrites the run in place — only verifies on pages its
+        //    generator can reproduce (RGB/Gray).
+        attempt(r, &src, &dest, page_index, Expect::Edited(object_index), |dest| {
+            r.edit_text_object(&src, page_index, object_index, &text, dest)
+                .map_err(|e| e.to_string())
+        })
+        .map_err(|_| {
+            "This text can't be changed without altering the rest of the page, so the page was left as it was."
+                .to_string()
+        })?;
+    }
+    commit_work(id, dest)?;
     refresh_info(id, &title)
+}
+
+/// Remove object `index` from `staged` by splicing, writing `dest`.
+fn splice_out(staged: &std::path::Path, page: u32, index: u32, dest: &std::path::Path) -> Result<(), String> {
+    let mut doc = TelosDocument::open(staged).map_err(|e| e.to_string())?;
+    doc.edit_page_object(page, index, telos_core::doc::ObjectEdit::Delete)
+        .map_err(|e| e.to_string())?;
+    doc.save_to(dest).map_err(|e| e.to_string())
+}
+
+/// Text style from the Edit-PDF formatting bar.
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct TextStyleArg {
+    /// "match" (the document's font, from `like_index`), "helvetica",
+    /// "times" or "courier".
+    font: String,
+    like_index: Option<u32>,
+    size: f32,
+    rgb: (u8, u8, u8),
+    bold: bool,
+    italic: bool,
+    underline: bool,
+    /// "left" | "center" | "right"
+    align: String,
+}
+
+impl TextStyleArg {
+    fn to_style(&self) -> telos_core::render::NewTextStyle {
+        use telos_core::render::{TextAlign, TextFamily};
+        telos_core::render::NewTextStyle {
+            family: match (self.font.as_str(), self.like_index) {
+                ("match", Some(i)) => TextFamily::Like(i),
+                ("times", _) => TextFamily::Times,
+                ("courier", _) => TextFamily::Courier,
+                _ => TextFamily::Helvetica,
+            },
+            size: self.size,
+            rgb: self.rgb,
+            bold: self.bold,
+            italic: self.italic,
+            underline: self.underline,
+            align: match self.align.as_str() {
+                "center" => TextAlign::Center,
+                "right" => TextAlign::Right,
+                _ => TextAlign::Left,
+            },
+        }
+    }
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct TextResult {
+    info: DocumentInfo,
+    /// Some line used Helvetica: the document's font lacks its characters.
+    fell_back: bool,
+}
+
+/// Edit PDF → Add text: a styled block whose first baseline starts at
+/// (x, y) points.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn add_styled_text(
+    id: u32,
+    page_index: u32,
+    x: f32,
+    y: f32,
+    text: String,
+    style: TextStyleArg,
+    title: String,
+) -> Result<TextResult, String> {
+    let r = renderer()?;
+    let (src, dest) = next_work_paths(id)?;
+    let mut fell_back = false;
+    attempt(r, &src, &dest, page_index, Expect::Added, |dest| {
+        fell_back = r
+            .add_styled_text(
+                &src,
+                page_index,
+                telos_core::render::TextPlacement::Baseline { x, y },
+                &text,
+                &style.to_style(),
+                dest,
+            )
+            .map_err(|e| e.to_string())?;
+        Ok(())
+    })
+    .map_err(|_| "The text couldn't be added without altering the rest of the page.".to_string())?;
+    commit_work(id, dest)?;
+    Ok(TextResult { info: refresh_info(id, &title)?, fell_back })
+}
+
+/// Replace a text run with restyled text at the same spot (size, colour,
+/// bold/italic/underline, alignment, font) — e.g. a grey placeholder
+/// filled in black in the form's own font.
+#[tauri::command]
+async fn restyle_text_object(
+    id: u32,
+    page_index: u32,
+    object_index: u32,
+    text: String,
+    style: TextStyleArg,
+    title: String,
+) -> Result<TextResult, String> {
+    let r = renderer()?;
+    let (src, dest) = next_work_paths(id)?;
+    let staged = dest.with_extension("stage.pdf");
+    let mut fell_back = false;
+    let result = attempt(r, &src, &dest, page_index, Expect::Replaced(object_index), |dest| {
+        fell_back = r
+            .add_styled_text(
+                &src,
+                page_index,
+                telos_core::render::TextPlacement::AtObject(object_index),
+                &text,
+                &style.to_style(),
+                &staged,
+            )
+            .map_err(|e| e.to_string())?;
+        splice_out(&staged, page_index, object_index, dest)
+    });
+    r.forget(&staged);
+    let _ = std::fs::remove_file(&staged);
+    result.map_err(|_| {
+        "This text can't be changed without altering the rest of the page, so the page was left as it was."
+            .to_string()
+    })?;
+    commit_work(id, dest)?;
+    Ok(TextResult { info: refresh_info(id, &title)?, fell_back })
 }
 
 #[tauri::command]
@@ -335,10 +719,17 @@ async fn delete_page_object(
     object_index: u32,
     title: String,
 ) -> Result<DocumentInfo, String> {
-    mutate_rendered(id, |r, src, dest| {
-        r.delete_page_object(src, page_index, object_index, dest)
-            .map_err(|e| e.to_string())
-    })?;
+    verified_edit(
+        id,
+        page_index,
+        Expect::Removed(object_index),
+        |doc| doc.edit_page_object(page_index, object_index, telos_core::doc::ObjectEdit::Delete),
+        |r, src, dest| {
+            r.delete_page_object(src, page_index, object_index, dest)
+                .map_err(|e| e.to_string())
+        },
+        "This object can't be deleted without altering the rest of the page, so the page was left as it was.",
+    )?;
     refresh_info(id, &title)
 }
 
@@ -368,10 +759,23 @@ async fn move_page_object(
     dy: f32,
     title: String,
 ) -> Result<DocumentInfo, String> {
-    mutate_rendered(id, |r, src, dest| {
-        r.translate_page_object(src, page_index, object_index, dx, dy, dest)
-            .map_err(|e| e.to_string())
-    })?;
+    verified_edit(
+        id,
+        page_index,
+        Expect::Moved(object_index, dx, dy),
+        |doc| {
+            doc.edit_page_object(
+                page_index,
+                object_index,
+                telos_core::doc::ObjectEdit::Translate { dx: dx as f64, dy: dy as f64 },
+            )
+        },
+        |r, src, dest| {
+            r.translate_page_object(src, page_index, object_index, dx, dy, dest)
+                .map_err(|e| e.to_string())
+        },
+        "This object can't be moved without altering the rest of the page, so the page was left as it was.",
+    )?;
     refresh_info(id, &title)
 }
 
@@ -393,10 +797,18 @@ async fn replace_image_object(
         .blocking_pick_file();
     let Some(file) = picked else { return Ok(None) };
     let image_path = file.into_path().map_err(|e| e.to_string())?;
-    mutate_rendered(id, |r, src, dest| {
-        r.replace_image_object(src, page_index, object_index, &image_path, dest)
-            .map_err(|e| e.to_string())
-    })?;
+    let bytes = std::fs::read(&image_path).map_err(|e| e.to_string())?;
+    verified_edit(
+        id,
+        page_index,
+        Expect::Edited(object_index),
+        |doc| doc.replace_image_object(page_index, object_index, &bytes),
+        |r, src, dest| {
+            r.replace_image_object(src, page_index, object_index, &image_path, dest)
+                .map_err(|e| e.to_string())
+        },
+        "This image can't be replaced without altering the rest of the page, so the page was left as it was.",
+    )?;
     refresh_info(id, &title).map(Some)
 }
 
@@ -679,26 +1091,27 @@ async fn export_images(app: tauri::AppHandle, id: u32) -> Result<Option<u32>, St
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-struct TextSegmentEntry {
-    /// (x, y, width, height) in PDF points, origin bottom-left.
+struct TextWordEntry {
     bounds: (f32, f32, f32, f32),
     text: String,
+    line: u32,
 }
 
 #[tauri::command]
-async fn get_text_segments(id: u32, page_index: u32) -> Result<Vec<TextSegmentEntry>, String> {
+async fn get_text_words(id: u32, page_index: u32) -> Result<Vec<TextWordEntry>, String> {
     let work = {
         let reg = REGISTRY.lock().unwrap();
         reg.docs.get(&id).ok_or("unknown document")?.work().clone()
     };
-    let segments = renderer()?
-        .text_segments(&work, page_index)
+    let words = renderer()?
+        .text_words(&work, page_index)
         .map_err(|e| e.to_string())?;
-    Ok(segments
+    Ok(words
         .into_iter()
-        .map(|s| TextSegmentEntry {
-            bounds: s.bounds,
-            text: s.text,
+        .map(|w| TextWordEntry {
+            bounds: w.bounds,
+            text: w.text,
+            line: w.line,
         })
         .collect())
 }
@@ -732,38 +1145,42 @@ async fn combine_documents(app: tauri::AppHandle) -> Result<Option<DocumentInfo>
     open_at(out, false).map(Some)
 }
 
-/// Open a path arriving from the OS (file association / argv): deliver to
-/// the frontend if it's ready, else queue for frontend_ready.
-fn open_external(app: &tauri::AppHandle, path: PathBuf) {
-    if !path.is_file() || path.extension().and_then(|e| e.to_str()) != Some("pdf") {
-        return;
-    }
-    match open_at(path, true) {
-        Ok(info) => {
-            let ready = *FRONTEND_READY.lock().unwrap();
-            if ready {
-                let _ = app.emit_to("main", "open-file", info);
-            } else {
-                PENDING_OPENS.lock().unwrap().push(info);
-            }
-        }
-        Err(e) => eprintln!("open-external failed: {e}"),
-    }
-}
-
-/// Frontend booted: close the splash, show the main window, and hand over
-/// any documents the OS asked us to open meanwhile.
-#[tauri::command]
-async fn frontend_ready(app: tauri::AppHandle) -> Result<Vec<DocumentInfo>, String> {
-    *FRONTEND_READY.lock().unwrap() = true;
-    if let Some(splash) = app.get_webview_window("splash") {
-        let _ = splash.close();
-    }
+/// Bring the main window forward, restoring it if minimised.
+fn reveal_main(app: &tauri::AppHandle) {
     if let Some(main) = app.get_webview_window("main") {
+        let _ = main.unminimize();
         let _ = main.show();
         let _ = main.set_focus();
     }
-    Ok(std::mem::take(&mut *PENDING_OPENS.lock().unwrap()))
+}
+
+/// Open a path arriving from the OS (file association / argv). The frontend
+/// does the opening, so these files get the same password prompt and error
+/// reporting as the in-app Open flow; until it has booted, they wait for
+/// frontend_ready.
+fn open_external(app: &tauri::AppHandle, path: PathBuf) {
+    let is_pdf = path
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("pdf"));
+    if !is_pdf || !path.is_file() {
+        return;
+    }
+    let path = path.to_string_lossy().into_owned();
+    if let Some(queue) = PENDING_OPENS.lock().unwrap().as_mut() {
+        queue.push(path);
+        return;
+    }
+    let _ = app.emit_to("main", "open-path", path);
+    reveal_main(app);
+}
+
+/// Frontend mounted: show the main window and hand over any documents the
+/// OS asked us to open meanwhile. No splash and nothing awaited first —
+/// the window appears as soon as there is UI to show.
+#[tauri::command]
+async fn frontend_ready(app: tauri::AppHandle) -> Result<Vec<String>, String> {
+    reveal_main(&app);
+    Ok(PENDING_OPENS.lock().unwrap().take().unwrap_or_default())
 }
 
 /// macOS: LaunchServices default-handler check/set for PDFs. Other
@@ -1037,7 +1454,7 @@ struct CompressResult {
     path: String,
     before: u64,
     after: u64,
-    images_downsampled: u32,
+    images_recompressed: u32,
 }
 
 /// Write a compressed copy via Save As. `target_dpi = None` is the
@@ -1047,6 +1464,7 @@ async fn compress_document(
     app: tauri::AppHandle,
     id: u32,
     target_dpi: Option<u32>,
+    jpeg_quality: Option<u8>,
     title: String,
 ) -> Result<Option<CompressResult>, String> {
     let work = {
@@ -1066,42 +1484,48 @@ async fn compress_document(
     let dest = dest.into_path().map_err(|e| e.to_string())?;
 
     let before = std::fs::metadata(&work).map_err(|e| e.to_string())?.len();
-    let mut images_downsampled = 0u32;
+    let images = target_dpi.map(|dpi| telos_core::doc::ImageCompression {
+        target_dpi: dpi.clamp(50, 600),
+        jpeg_quality: jpeg_quality.unwrap_or(75).clamp(1, 100),
+    });
     let staged = work_dir()?.join(format!("compress-{id}.pdf"));
-    let structural_src = if let Some(dpi) = target_dpi {
-        images_downsampled = renderer()?
-            .downsample_images(&work, dpi.clamp(50, 600), &staged)
-            .map_err(|e| e.to_string())?;
-        staged.clone()
-    } else {
-        work.clone()
-    };
-    telos_core::doc::compact_to(&structural_src, &dest).map_err(|e| e.to_string())?;
-    let _ = std::fs::remove_file(&staged);
+    let mut images_recompressed =
+        telos_core::doc::compress_to(&work, &staged, images).map_err(|e| e.to_string())?;
 
     // Compression is best-effort: if the pipeline grew the file (tiny or
     // already-optimal documents), fall back to a plain copy.
-    let mut after = std::fs::metadata(&dest).map_err(|e| e.to_string())?.len();
-    if after >= before {
-        std::fs::copy(&work, &dest).map_err(|e| e.to_string())?;
+    let mut after = std::fs::metadata(&staged).map_err(|e| e.to_string())?.len();
+    let result = if after < before {
+        std::fs::copy(&staged, &dest)
+    } else {
         after = before;
-        images_downsampled = 0;
-    }
+        images_recompressed = 0;
+        if dest == work {
+            Ok(before)
+        } else {
+            std::fs::copy(&work, &dest)
+        }
+    };
+    let _ = std::fs::remove_file(&staged);
+    result.map_err(|e| e.to_string())?;
     Ok(Some(CompressResult {
         path: dest.to_string_lossy().into_owned(),
         before,
         after,
-        images_downsampled,
+        images_recompressed,
     }))
 }
 
-/// Remove password protection, producing an unlocked working copy. Works
-/// for files opened via the unlock prompt AND owner/permission-password
-/// files (which open without a prompt). The document is shown unlocked and
-/// marked unsaved; the title gains a `_UNLOCKED` suffix and Save As
-/// (Cmd+S) defaults to the original folder.
+/// Remove password protection and save the result as
+/// `Documents/TelosPDF/<name>_UNLOCKED.pdf`, which the tab then continues on.
+/// Works for files opened via the unlock prompt AND owner/permission-password
+/// files (which open without a prompt). The protected original is untouched.
 #[tauri::command]
-async fn remove_password(id: u32, title: String) -> Result<DocumentInfo, String> {
+async fn remove_password(
+    app: tauri::AppHandle,
+    id: u32,
+    title: String,
+) -> Result<DocumentInfo, String> {
     let (work, was_protected, origin) = {
         let reg = REGISTRY.lock().unwrap();
         let entry = reg.docs.get(&id).ok_or("unknown document")?;
@@ -1112,44 +1536,60 @@ async fn remove_password(id: u32, title: String) -> Result<DocumentInfo, String>
         )
     };
 
-    if !was_protected {
-        // Not opened via the unlock flow — check for owner/permission
-        // encryption we can strip with an empty user password.
+    // Opened via the unlock flow: already decrypted in the work copy.
+    // Otherwise check for owner/permission encryption we can strip with an
+    // empty user password.
+    let unlocked = if was_protected {
+        work
+    } else {
         let source = origin.clone().unwrap_or_else(|| work.clone());
         let unlocked = work_dir()?.join(format!("{id}-nopass.pdf"));
         match telos_core::doc::unlock_to(&source, &unlocked, "") {
-            Ok(()) => {
-                let mut reg = REGISTRY.lock().unwrap();
-                let entry = reg.docs.get_mut(&id).ok_or("unknown document")?;
-                entry.push_state(unlocked);
-                entry.saved_pos = None;
-            }
+            Ok(()) => unlocked,
             Err(telos_core::doc::DocError::NotProtected) => {
                 return Err("This document isn't password-protected.".into());
             }
             Err(e) => return Err(e.to_string()),
         }
-    } else {
-        // Already decrypted in the work copy — just mark unsaved.
-        let mut reg = REGISTRY.lock().unwrap();
-        let entry = reg.docs.get_mut(&id).ok_or("unknown document")?;
-        entry.was_protected = false;
-        entry.saved_pos = None;
+    };
+
+    let dir = app
+        .path()
+        .document_dir()
+        .map_err(|e| e.to_string())?
+        .join("TelosPDF");
+    std::fs::create_dir_all(&dir)
+        .map_err(|e| format!("could not create {}: {e}", dir.display()))?;
+    let stem = origin
+        .as_deref()
+        .unwrap_or(std::path::Path::new(&title))
+        .file_stem()
+        .map_or_else(|| "document".into(), |s| s.to_string_lossy());
+    let dest = unused_unlocked_path(&dir, &stem);
+    std::fs::copy(&unlocked, &dest)
+        .map_err(|e| format!("could not save to {}: {e}", dest.display()))?;
+    if !was_protected {
+        let _ = std::fs::remove_file(&unlocked);
     }
 
-    // Suggested name: <stem>_UNLOCKED.pdf.
-    let base = title
-        .strip_suffix(".pdf")
-        .or_else(|| title.strip_suffix(".PDF"))
-        .unwrap_or(&title);
-    let unlocked_title = format!("{base}_UNLOCKED.pdf");
-    {
-        let mut reg = REGISTRY.lock().unwrap();
-        if let Some(entry) = reg.docs.get_mut(&id) {
-            entry.save_path = None; // never overwrite the protected original
-        }
+    let name = dest
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or(title);
+    adopt_saved_file(id, dest)?;
+    refresh_info(id, &name)
+}
+
+/// `<dir>/<stem>_UNLOCKED.pdf`, numbered if taken, so an earlier unlocked
+/// copy is never overwritten.
+fn unused_unlocked_path(dir: &std::path::Path, stem: &str) -> PathBuf {
+    let mut path = dir.join(format!("{stem}_UNLOCKED.pdf"));
+    let mut n = 2;
+    while path.exists() {
+        path = dir.join(format!("{stem}_UNLOCKED ({n}).pdf"));
+        n += 1;
     }
-    refresh_info(id, &unlocked_title)
+    path
 }
 
 /// Save (Cmd+S): write directly to the document's file if it has one. Ok(Some)
@@ -1179,6 +1619,27 @@ async fn save_document(id: u32, title: String) -> Result<Option<DocumentInfo>, S
         entry.saved_pos = Some(entry.pos);
     }
     refresh_info(id, &title).map(Some)
+}
+
+/// Make `dest` the document's new baseline; undo history before the save is
+/// released (temp files only).
+fn adopt_saved_file(id: u32, dest: PathBuf) -> Result<(), String> {
+    let work = work_dir()?;
+    let mut reg = REGISTRY.lock().unwrap();
+    let entry = reg.docs.get_mut(&id).ok_or("unknown document")?;
+    for old in entry.history.drain(..) {
+        if old.starts_with(&work) {
+            let _ = std::fs::remove_file(old);
+        }
+    }
+    entry.history = vec![dest.clone()];
+    entry.pos = 0;
+    entry.saved_pos = Some(0);
+    entry.model = Model::NotLoaded;
+    entry.origin = Some(dest.clone());
+    entry.save_path = Some(dest);
+    entry.was_protected = false;
+    Ok(())
 }
 
 /// Save the document's current state to a user-chosen location. The entry
@@ -1219,26 +1680,7 @@ async fn save_document_as(
     };
     let dest = dest.into_path().map_err(|e| e.to_string())?;
     std::fs::copy(&work, &dest).map_err(|e| format!("could not save: {e}"))?;
-
-    {
-        let mut reg = REGISTRY.lock().unwrap();
-        let entry = reg.docs.get_mut(&id).ok_or("unknown document")?;
-        // The saved file becomes the document's new baseline; undo history
-        // before the save is released (temp files only).
-        let work = work_dir()?;
-        for old in entry.history.drain(..) {
-            if old.starts_with(&work) {
-                let _ = std::fs::remove_file(old);
-            }
-        }
-        entry.history = vec![dest.clone()];
-        entry.pos = 0;
-        entry.saved_pos = Some(0);
-        entry.model = Model::NotLoaded;
-        entry.origin = Some(dest.clone());
-        entry.save_path = Some(dest);
-        entry.was_protected = false;
-    }
+    adopt_saved_file(id, dest)?;
     refresh_info(id, &title).map(Some)
 }
 
@@ -1357,8 +1799,10 @@ async fn set_form_field(
     refresh_info(id, &title)
 }
 
-/// Place an image (base64 PNG/JPEG, e.g. a drawn signature) on a page.
+/// Place an image (PNG/JPEG data URL, e.g. a signature) with its
+/// bottom-left at (x, y) points, `width_pt` wide, height from its aspect.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)]
 async fn place_image(
     id: u32,
     page_index: u32,
@@ -1366,17 +1810,91 @@ async fn place_image(
     y: f32,
     width_pt: f32,
     image_base64: String,
+    rotation: Option<f32>,
     title: String,
 ) -> Result<DocumentInfo, String> {
-    use base64::Engine;
-    let bytes = base64::engine::general_purpose::STANDARD
-        .decode(image_base64.trim_start_matches("data:image/png;base64,"))
-        .map_err(|e| format!("bad image data: {e}"))?;
-    mutate_rendered(id, |r, src, dest| {
-        r.add_image_object(src, page_index, x, y, width_pt, &bytes, dest)
-            .map_err(|e| e.to_string())
-    })?;
+    let bytes = decode_image_data(&image_base64)?;
+    let (pw, ph) = telos_core::doc::image_dimensions(&bytes).ok_or("unreadable image")?;
+    let w = width_pt.max(8.0);
+    let h = (w * ph as f32 / pw.max(1) as f32).max(1.0);
+    insert_image_bytes(id, page_index, (x, y, w, h), &bytes, rotation.unwrap_or(0.0))?;
     refresh_info(id, &title)
+}
+
+/// Pick an image file and hand it to the webview as a data URL (the
+/// signature editor and Insert image decode and clean it up in a canvas).
+/// None if cancelled.
+#[tauri::command]
+async fn pick_image_data(app: tauri::AppHandle) -> Result<Option<String>, String> {
+    use base64::Engine;
+    let picked = app
+        .dialog()
+        .file()
+        .add_filter(
+            "Images",
+            &["png", "jpg", "jpeg", "webp", "gif", "bmp", "heic", "heif", "tif", "tiff"],
+        )
+        .blocking_pick_file();
+    let Some(file) = picked else { return Ok(None) };
+    let path = file.into_path().map_err(|e| e.to_string())?;
+    let bytes = std::fs::read(&path).map_err(|e| e.to_string())?;
+    let ext = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let mime = match ext.as_str() {
+        "jpg" | "jpeg" => "image/jpeg",
+        "webp" => "image/webp",
+        "gif" => "image/gif",
+        "bmp" => "image/bmp",
+        "heic" => "image/heic",
+        "heif" => "image/heif",
+        "tif" | "tiff" => "image/tiff",
+        _ => "image/png",
+    };
+    Ok(Some(format!(
+        "data:{mime};base64,{}",
+        base64::engine::general_purpose::STANDARD.encode(bytes)
+    )))
+}
+
+/// Edit PDF → Insert image: draw an image into (x, y, w, h) points.
+#[tauri::command]
+#[allow(clippy::too_many_arguments)]
+async fn insert_image(
+    id: u32,
+    page_index: u32,
+    x: f32,
+    y: f32,
+    width: f32,
+    height: f32,
+    image_base64: String,
+    rotation: Option<f32>,
+    title: String,
+) -> Result<DocumentInfo, String> {
+    let bytes = decode_image_data(&image_base64)?;
+    let rect = (x, y, width.max(1.0), height.max(1.0));
+    insert_image_bytes(id, page_index, rect, &bytes, rotation.unwrap_or(0.0))?;
+    refresh_info(id, &title)
+}
+
+/// lopdf keeps JPEGs as JPEG and adds a soft mask for transparency (PDFium's
+/// image objects store raw pixels and are many times larger); PDFium is
+/// the fallback for files lopdf can't parse.
+/// `rotation` is clockwise degrees (as seen on screen) about the centre.
+fn insert_image_bytes(id: u32, page: u32, rect: Bounds, bytes: &[u8], rotation: f32) -> Result<(), String> {
+    verified_edit(
+        id,
+        page,
+        Expect::Added,
+        |doc| doc.insert_image(page, rect, bytes, rotation),
+        |r, src, dest| {
+            r.add_image_object(src, page, rect.0, rect.1, rect.2, bytes, rotation, dest)
+                .map_err(|e| e.to_string())
+        },
+        "The image couldn't be added without altering the rest of the page, so the page was left as it was.",
+    )
 }
 
 /// Optional Unlimited-OCR (Baidu, 3B) model files — downloaded on demand from
@@ -2485,6 +3003,44 @@ fn cups_bin(name: &str) -> String {
     }
 }
 
+/// A CUPS tool with untranslated output: the parsers below read lpstat's
+/// labels ("Status:", "Alerts:"), which otherwise follow the user's locale.
+#[cfg(not(target_os = "windows"))]
+fn cups(name: &str) -> std::process::Command {
+    let mut cmd = command(cups_bin(name));
+    cmd.env("LC_ALL", "C");
+    cmd
+}
+
+/// Run a PowerShell snippet and return its stdout (Windows print spooler).
+#[cfg(target_os = "windows")]
+fn powershell(script: &str) -> Result<String, String> {
+    let out = command("powershell")
+        .args(["-NoProfile", "-NonInteractive", "-Command", script])
+        .output()
+        .map_err(|e| format!("could not run PowerShell: {e}"))?;
+    if out.status.success() {
+        Ok(String::from_utf8_lossy(&out.stdout).into_owned())
+    } else {
+        Err(String::from_utf8_lossy(&out.stderr).trim().to_string())
+    }
+}
+
+/// A value for a single-quoted PowerShell string.
+#[cfg(target_os = "windows")]
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+/// The Windows default printer — where the shell print verb sends jobs.
+#[cfg(target_os = "windows")]
+fn windows_default_printer() -> Option<String> {
+    powershell("(Get-CimInstance Win32_Printer -Filter 'Default=TRUE').Name")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
 /// Available printers and the default (from CUPS `lpstat`). On Windows the
 /// list is empty and we print via the shell "print" verb instead.
 #[derive(Serialize)]
@@ -2498,7 +3054,7 @@ struct PrinterList {
 fn list_printers() -> PrinterList {
     #[cfg(not(target_os = "windows"))]
     {
-        let printers = command(cups_bin("lpstat"))
+        let printers = cups("lpstat")
             .arg("-a")
             .output()
             .ok()
@@ -2510,17 +3066,18 @@ fn list_printers() -> PrinterList {
                     .collect()
             })
             .unwrap_or_default();
-        let default = command(cups_bin("lpstat"))
+        let default = cups("lpstat")
             .arg("-d")
             .output()
             .ok()
             .filter(|o| o.status.success())
+            // "system default destination: X", or "no system default
+            // destination" (no colon) when none is set.
             .and_then(|o| {
                 String::from_utf8_lossy(&o.stdout)
-                    .rsplit(':')
-                    .next()
-                    .map(|s| s.trim().to_string())
-                    .filter(|s| !s.is_empty())
+                    .split_once(':')
+                    .map(|(_, name)| name.trim().to_string())
+                    .filter(|name| !name.is_empty())
             });
         PrinterList { printers, default }
     }
@@ -2538,6 +3095,8 @@ fn list_printers() -> PrinterList {
 #[serde(rename_all = "camelCase")]
 struct PrintOptions {
     printer: Option<String>,
+    /// Job name shown in queues (the document title).
+    title: Option<String>,
     copies: u32,
     /// Custom page range like "1-3,5" (empty = all).
     pages: Option<String>,
@@ -2548,8 +3107,29 @@ struct PrintOptions {
     reverse: bool,
 }
 
+/// What a sent print hands back, so the app can follow the job.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+struct PrintSent {
+    /// Spooler job id ("Canon_LBP2900-42"). None where the spooler doesn't
+    /// report one (the Windows shell print verb).
+    job_id: Option<String>,
+    printer: Option<String>,
+}
+
+/// The job id in `lp`'s reply: "request id is Canon_LBP2900-42 (1 file(s))".
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn lp_job_id(stdout: &str) -> Option<String> {
+    stdout
+        .split("request id is ")
+        .nth(1)?
+        .split_whitespace()
+        .next()
+        .map(str::to_string)
+}
+
 #[tauri::command]
-async fn print_document(id: u32, options: PrintOptions) -> Result<(), String> {
+async fn print_document(id: u32, options: PrintOptions) -> Result<PrintSent, String> {
     let work = {
         let reg = REGISTRY.lock().unwrap();
         reg.docs.get(&id).ok_or("unknown document")?.work().clone()
@@ -2558,10 +3138,14 @@ async fn print_document(id: u32, options: PrintOptions) -> Result<(), String> {
 
     #[cfg(not(target_os = "windows"))]
     {
-        let mut cmd = command(cups_bin("lp"));
+        let mut cmd = cups("lp");
         cmd.arg("-n").arg(copies.to_string());
-        if let Some(name) = options.printer.as_deref().filter(|p| !p.is_empty()) {
+        let printer = options.printer.filter(|p| !p.is_empty());
+        if let Some(name) = printer.as_deref() {
             cmd.arg("-d").arg(name);
+        }
+        if let Some(title) = options.title.as_deref().filter(|t| !t.trim().is_empty()) {
+            cmd.arg("-t").arg(title);
         }
         if let Some(range) = options
             .pages
@@ -2593,11 +3177,18 @@ async fn print_document(id: u32, options: PrintOptions) -> Result<(), String> {
                 String::from_utf8_lossy(&out.stderr)
             ));
         }
-        Ok(())
+        let job_id = lp_job_id(&String::from_utf8_lossy(&out.stdout));
+        let printer = printer.or_else(|| {
+            job_id
+                .as_deref()
+                .and_then(|id| id.rsplit_once('-'))
+                .map(|(p, _)| p.to_string())
+        });
+        Ok(PrintSent { job_id, printer })
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = options;
+        let _ = (options, copies);
         let status = command("cmd")
             .args(["/C", "start", "/min", ""])
             .arg("/print")
@@ -2605,19 +3196,73 @@ async fn print_document(id: u32, options: PrintOptions) -> Result<(), String> {
             .status()
             .map_err(|e| format!("could not print: {e}"))?;
         if status.success() {
-            Ok(())
+            Ok(PrintSent {
+                job_id: None,
+                printer: windows_default_printer(),
+            })
         } else {
             Err("printing failed".into())
         }
     }
 }
 
-/// Cancel a queued print job by its CUPS id (e.g. "Canon_LBP2900-42").
+/// Show the operating system's own print queue window.
+#[tauri::command]
+fn open_print_queue(printer: Option<String>) -> Result<(), String> {
+    #[cfg(target_os = "macos")]
+    {
+        let _ = printer;
+        let opens = |args: &[&str]| {
+            command("/usr/bin/open")
+                .args(args)
+                .status()
+                .is_ok_and(|s| s.success())
+        };
+        // macOS 26+: Print Center holds every queue. It has to come to the
+        // front: opened in the background it quits within seconds. Older
+        // macOS: Printers settings, where each printer has its queue.
+        let opened = opens(&["-b", "com.apple.printcenter"])
+            || opens(&["x-apple.systempreferences:com.apple.Print-Scan-Settings.extension"])
+            || opens(&["/System/Library/PreferencePanes/PrintAndFax.prefPane"]);
+        if opened {
+            Ok(())
+        } else {
+            Err("Could not open the print queue.".into())
+        }
+    }
+    #[cfg(target_os = "windows")]
+    {
+        let name = printer
+            .filter(|p| !p.is_empty())
+            .or_else(windows_default_printer)
+            .ok_or("No printer to show the queue for.")?;
+        command("rundll32.exe")
+            .args(["printui.dll,PrintUIEntry", "/o", "/n"])
+            .arg(name)
+            .spawn()
+            .map(|_| ())
+            .map_err(|e| format!("could not open the print queue: {e}"))
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        // Linux: system-config-printer's job viewer, where installed.
+        let mut cmd = command("system-config-printer");
+        cmd.arg("--show-jobs");
+        if let Some(name) = printer.filter(|p| !p.is_empty()) {
+            cmd.arg(name);
+        }
+        cmd.spawn()
+            .map(|_| ())
+            .map_err(|_| "No print queue viewer is installed (system-config-printer).".into())
+    }
+}
+
+/// Cancel a queued print job by its spooler id (e.g. "Canon_LBP2900-42").
 #[tauri::command]
 fn cancel_print_job(job_id: String) -> Result<(), String> {
     #[cfg(not(target_os = "windows"))]
     {
-        let out = command(cups_bin("cancel"))
+        let out = cups("cancel")
             .arg(&job_id)
             .output()
             .map_err(|e| format!("could not cancel: {e}"))?;
@@ -2629,57 +3274,209 @@ fn cancel_print_job(job_id: String) -> Result<(), String> {
     }
     #[cfg(target_os = "windows")]
     {
-        let _ = job_id;
-        Err("Cancel from the Windows print queue.".into())
+        let (printer, number) = job_id
+            .rsplit_once('-')
+            .filter(|(_, n)| n.chars().all(|c| c.is_ascii_digit()))
+            .ok_or("unknown print job")?;
+        powershell(&format!(
+            "Remove-PrintJob -PrinterName {} -ID {number}",
+            ps_quote(printer)
+        ))
+        .map(|_| ())
     }
 }
 
-/// One job in the system print queue (from CUPS `lpstat -o`).
-#[derive(Serialize)]
+/// One job in the system print queue, as the queue popup shows it.
+#[derive(Serialize, Debug, PartialEq)]
 #[serde(rename_all = "camelCase")]
 struct PrintJob {
+    /// "<printer>-<number>" on every platform; cancel takes it back.
     id: String,
     printer: String,
-    size: String,
+    /// Document name, where the spooler reports one (Windows).
+    title: Option<String>,
+    /// "queued" | "held" | "printing" | "done" | "cancelled" | "failed"
+    state: &'static str,
+    /// What the spooler or printer says, e.g. "Processing page 3...".
+    message: String,
+    /// Pages finished so far, when known.
+    pages_done: Option<u32>,
+    /// Pages in the job, when the spooler knows.
+    pages_total: Option<u32>,
+    /// Submission time in ms since the epoch, when known (Windows), to find
+    /// a job the shell print verb queued without reporting its id.
+    submitted_ms: Option<u64>,
     when: String,
 }
 
-/// The current system print queue — jobs from this app and anywhere else,
-/// still pending on the spooler.
+/// The page a status message says is under way ("Processing page 3...",
+/// "Printing page 2, 45% complete").
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn page_under_way(message: &str) -> Option<u32> {
+    let lower = message.to_ascii_lowercase();
+    let rest = &lower[lower.find("page ")? + 5..];
+    rest.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()
+}
+
+/// Job state from CUPS job-state-reasons. Jobs listed by `-W completed`
+/// have all ended; the reasons only say how.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn cups_job_state(reasons: &str, finished: bool) -> &'static str {
+    let has = |word: &str| reasons.split_whitespace().any(|r| r.contains(word));
+    if finished {
+        if has("canceled") {
+            "cancelled"
+        } else if has("aborted") || has("error") || has("unsupported") || has("insufficient") {
+            "failed"
+        } else {
+            "done"
+        }
+    } else if has("job-printing") || has("job-transforming") {
+        "printing"
+    } else if has("hold") || has("held") {
+        "held"
+    } else {
+        "queued"
+    }
+}
+
+/// Parse `lpstat -l -o` in the C locale. Each job is a header line
+/// (id, user, size, date) followed by indented Status/Alerts lines.
+#[cfg_attr(target_os = "windows", allow(dead_code))]
+fn parse_lpstat_jobs(text: &str, finished: bool) -> Vec<PrintJob> {
+    let mut jobs: Vec<PrintJob> = Vec::new();
+    for line in text.lines() {
+        if !line.starts_with(char::is_whitespace) {
+            let mut parts = line.split_whitespace();
+            let Some(id) = parts.next() else {
+                continue;
+            };
+            let _user = parts.next();
+            let _size = parts.next();
+            jobs.push(PrintJob {
+                id: id.to_string(),
+                printer: id
+                    .rsplit_once('-')
+                    .map_or(id, |(printer, _)| printer)
+                    .replace('_', " "),
+                title: None,
+                state: if finished { "done" } else { "queued" },
+                message: String::new(),
+                pages_done: None,
+                pages_total: None,
+                submitted_ms: None,
+                when: parts.collect::<Vec<_>>().join(" "),
+            });
+            continue;
+        }
+        let Some(job) = jobs.last_mut() else {
+            continue;
+        };
+        let line = line.trim();
+        if let Some(status) = line.strip_prefix("Status:") {
+            job.message = status.trim().to_string();
+        } else if let Some(reasons) = line.strip_prefix("Alerts:") {
+            job.state = cups_job_state(reasons, finished);
+        }
+    }
+    for job in &mut jobs {
+        if job.state == "printing" {
+            job.pages_done = page_under_way(&job.message).map(|p| p.saturating_sub(1));
+        }
+    }
+    jobs
+}
+
+/// Windows JobStatus flags ("Printing, Retained") to a job state.
+#[cfg(target_os = "windows")]
+fn windows_job_state(status: &str) -> &'static str {
+    let has = |flag: &str| status.split(", ").any(|f| f == flag);
+    if has("Deleting") || has("Deleted") {
+        "cancelled"
+    } else if has("Printed") || has("Complete") {
+        "done"
+    } else if has("Printing") || has("Spooling") || has("RenderingLocally") {
+        "printing"
+    } else if has("Paused") {
+        "held"
+    } else {
+        "queued"
+    }
+}
+
+/// The current system print queue — jobs from this app and anywhere else —
+/// plus how the jobs in `track` ended, if they already have.
 #[tauri::command]
-fn print_queue() -> Vec<PrintJob> {
+fn print_queue(track: Vec<String>) -> Vec<PrintJob> {
     #[cfg(not(target_os = "windows"))]
     {
-        let text = command(cups_bin("lpstat"))
-            .arg("-o")
-            .output()
-            .ok()
-            .filter(|o| o.status.success())
-            .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
-            .unwrap_or_default();
-        text.lines()
-            .filter_map(|line| {
-                let mut parts = line.split_whitespace();
-                let id = parts.next()?.to_string();
-                let printer = id
-                    .rsplit_once('-')
-                    .map(|(p, _)| p.replace('_', " "))
-                    .unwrap_or_else(|| id.clone());
-                let _user = parts.next();
-                let size = parts.next().unwrap_or("").to_string();
-                let when = parts.collect::<Vec<_>>().join(" ");
-                Some(PrintJob {
-                    id,
-                    printer,
-                    size,
-                    when,
-                })
-            })
-            .collect()
+        let lpstat = |cmd: &mut std::process::Command| {
+            cmd.output()
+                .ok()
+                .filter(|o| o.status.success())
+                .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                .unwrap_or_default()
+        };
+        let mut jobs = parse_lpstat_jobs(&lpstat(cups("lpstat").args(["-l", "-o"])), false);
+        let ended: Vec<&String> = track
+            .iter()
+            .filter(|id| !jobs.iter().any(|j| &&j.id == id))
+            .collect();
+        let printers: std::collections::BTreeSet<&str> = ended
+            .iter()
+            .filter_map(|id| id.rsplit_once('-').map(|(printer, _)| printer))
+            .collect();
+        if !printers.is_empty() {
+            let destinations = printers.into_iter().collect::<Vec<_>>().join(",");
+            let history = lpstat(cups("lpstat").args(["-W", "completed", "-l", "-o", &destinations]));
+            jobs.extend(
+                parse_lpstat_jobs(&history, true)
+                    .into_iter()
+                    .filter(|j| ended.contains(&&j.id)),
+            );
+        }
+        jobs
     }
     #[cfg(target_os = "windows")]
     {
-        Vec::new()
+        let _ = track;
+        let script = "$ErrorActionPreference='SilentlyContinue'; \
+            ConvertTo-Json -Compress -InputObject @(Get-Printer | ForEach-Object { Get-PrintJob -PrinterName $_.Name } | ForEach-Object { \
+            [pscustomobject]@{ id=$_.Id; printer=$_.PrinterName; title=$_.DocumentName; status=[string]$_.JobStatus; \
+            total=$_.TotalPages; done=$_.PagesPrinted; \
+            submitted=([DateTimeOffset]$_.SubmittedTime).ToUnixTimeMilliseconds(); when=$_.SubmittedTime.ToString('g') } })";
+        let Ok(json) = powershell(script) else {
+            return Vec::new();
+        };
+        let rows: Vec<serde_json::Value> = serde_json::from_str(json.trim()).unwrap_or_default();
+        rows.iter()
+            .filter_map(|row| {
+                let printer = row["printer"].as_str()?.to_string();
+                let status = row["status"].as_str().unwrap_or("");
+                let state = windows_job_state(status);
+                let number = |key: &str| row[key].as_u64().map(|n| n as u32).filter(|n| *n > 0);
+                Some(PrintJob {
+                    id: format!("{printer}-{}", row["id"].as_u64()?),
+                    title: row["title"].as_str().map(str::to_string),
+                    state,
+                    // Normal states speak for themselves; flags like Error
+                    // or PaperOut are what the user needs to see.
+                    message: if matches!(state, "queued" | "printing") && !status.is_empty()
+                        && status.split(", ").any(|f| {
+                            matches!(f, "Error" | "Offline" | "PaperOut" | "Blocked" | "UserIntervention")
+                        }) {
+                        status.to_string()
+                    } else {
+                        String::new()
+                    },
+                    pages_done: row["done"].as_u64().map(|n| n as u32),
+                    pages_total: number("total"),
+                    submitted_ms: row["submitted"].as_u64(),
+                    when: row["when"].as_str().unwrap_or("").to_string(),
+                    printer,
+                })
+            })
+            .collect()
     }
 }
 
@@ -3077,7 +3874,18 @@ fn fit_main_window_to_screen(app: &tauri::AppHandle) {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    let builder = tauri::Builder::default();
+    // Windows/Linux start a new process per double-click: fold it into the
+    // running app instead of opening a second window. macOS delivers these
+    // to the running process itself (RunEvent::Opened). Must register first.
+    #[cfg(any(windows, target_os = "linux"))]
+    let builder = builder.plugin(tauri_plugin_single_instance::init(|app, argv, cwd| {
+        for arg in argv.iter().skip(1) {
+            open_external(app, PathBuf::from(&cwd).join(arg));
+        }
+        reveal_main(app);
+    }));
+    builder
         .plugin(tauri_plugin_dialog::init())
         .plugin(tauri_plugin_updater::Builder::new().build())
         .plugin(tauri_plugin_process::init())
@@ -3088,6 +3896,7 @@ pub fn run() {
         .register_asynchronous_uri_scheme_protocol("telos", |_ctx, request, responder| {
             let uri = request.uri().clone();
             std::thread::spawn(move || {
+                mark_user_initiated();
                 let response = match handle_telos_request(&uri) {
                     Ok((body, mime)) => Response::builder()
                         .status(StatusCode::OK)
@@ -3129,7 +3938,7 @@ pub fn run() {
             office_available,
             create_from_office,
             export_office,
-            get_text_segments,
+            get_text_words,
             combine_documents,
             save_document,
             save_document_as,
@@ -3145,6 +3954,10 @@ pub fn run() {
             get_form_fields,
             set_form_field,
             place_image,
+            insert_image,
+            add_styled_text,
+            restyle_text_object,
+            pick_image_data,
             place_stamp,
             add_shape,
             add_ink,
@@ -3164,6 +3977,7 @@ pub fn run() {
             print_document,
             print_queue,
             cancel_print_job,
+            open_print_queue,
             unlock_document,
             protect_document,
             remove_password,
@@ -3177,6 +3991,24 @@ pub fn run() {
         ])
         .setup(|app| {
             fit_main_window_to_screen(app.handle());
+            // Load PDFium while the webview boots, so the first document
+            // (often the one the app was launched to open) renders without
+            // waiting for the library to load.
+            std::thread::spawn(|| {
+                mark_user_initiated();
+                let _ = renderer();
+            });
+            // Safety net: if the UI never reports in (a crash before mount),
+            // show the window anyway rather than leave an invisible app.
+            let fallback = app.handle().clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_secs(4));
+                if let Some(main) = fallback.get_webview_window("main") {
+                    if !main.is_visible().unwrap_or(true) {
+                        reveal_main(&fallback);
+                    }
+                }
+            });
             // Windows/Linux (and dev): associated files arrive as argv.
             let handle = app.handle().clone();
             for arg in std::env::args().skip(1) {
@@ -3198,4 +4030,232 @@ pub fn run() {
             }
             let _ = (app, &event);
         });
+}
+
+#[cfg(test)]
+mod print_tests {
+    use super::{lp_job_id, page_under_way, parse_lpstat_jobs};
+
+    // Captured from a real queue (macOS, CUPS 2.3, a remote Canon on a Pi).
+    const ACTIVE: &str = "\
+Canon_LBP2900_Pi-57     Siddharth       907264   Tue Nov 17 05:19:58 2026
+\tStatus: Processing page 3...
+\tAlerts: job-printing
+\tqueued for Canon_LBP2900_Pi
+Canon_LBP2900_Pi-58     Siddharth       907264   Tue Nov 17 05:21:46 2026
+\tStatus: Waiting for printer to become available.
+\tAlerts: job-queued
+\tqueued for Canon_LBP2900_Pi
+Office-Laser-3     Siddharth       1024   Tue Nov 17 05:22:00 2026
+\tStatus: 
+\tAlerts: job-hold-until-specified
+\tqueued for Office-Laser
+";
+
+    const COMPLETED: &str = "\
+Canon_LBP2900_Pi-57     Siddharth       907264   Tue Nov 17 05:21:00 2026
+\tStatus: 
+\tAlerts: processing-to-stop-point
+\tqueued for Canon_LBP2900_Pi
+Canon_LBP2900_Pi-42     Siddharth       907264   Sun Nov 15 13:31:32 2026
+\tStatus: 
+\tAlerts: job-canceled-by-user
+\tqueued for Canon_LBP2900_Pi
+Canon_LBP2900_Pi-43     Siddharth       907264   Sun Nov 15 15:38:16 2026
+\tStatus: Unable to send data to printer.
+\tAlerts: aborted-by-system
+\tqueued for Canon_LBP2900_Pi
+";
+
+    #[test]
+    fn active_jobs_report_state_progress_and_printer_message() {
+        let jobs = parse_lpstat_jobs(ACTIVE, false);
+        let summary: Vec<_> = jobs
+            .iter()
+            .map(|j| (j.id.as_str(), j.printer.as_str(), j.state, j.pages_done))
+            .collect();
+        assert_eq!(
+            summary,
+            [
+                ("Canon_LBP2900_Pi-57", "Canon LBP2900 Pi", "printing", Some(2)),
+                ("Canon_LBP2900_Pi-58", "Canon LBP2900 Pi", "queued", None),
+                ("Office-Laser-3", "Office-Laser", "held", None),
+            ]
+        );
+        assert_eq!(jobs[1].message, "Waiting for printer to become available.");
+        assert_eq!(jobs[0].when, "Tue Nov 17 05:19:58 2026");
+    }
+
+    #[test]
+    fn finished_jobs_say_how_they_ended() {
+        let states: Vec<_> = parse_lpstat_jobs(COMPLETED, true)
+            .iter()
+            .map(|j| j.state)
+            .collect();
+        assert_eq!(states, ["done", "cancelled", "failed"]);
+    }
+
+    #[test]
+    fn reads_the_job_id_lp_reports() {
+        assert_eq!(
+            lp_job_id("request id is Canon_LBP2900_Pi-57 (1 file(s))\n").as_deref(),
+            Some("Canon_LBP2900_Pi-57")
+        );
+        assert_eq!(lp_job_id(""), None);
+    }
+
+    #[test]
+    fn finds_the_page_under_way() {
+        assert_eq!(page_under_way("Processing page 3..."), Some(3));
+        assert_eq!(page_under_way("Printing page 12, 45% complete."), Some(12));
+        assert_eq!(page_under_way("Waiting for printer."), None);
+    }
+}
+
+#[cfg(test)]
+mod edit_tests {
+    //! The verified-edit glue on a CMYK page (needs `cargo xtask fetch-pdfium`).
+    use super::*;
+
+    /// Minimal PDF: CMYK rect, chained "Hello"+" World", triangle, "Alone".
+    fn cmyk_fixture(name: &str) -> PathBuf {
+        let content = "q 0.1 0.04 0 0 k 50 600 200 100 re f Q\n\
+            0 0 0 1 k BT /F1 12 Tf 60 650 Td (Hello) Tj ( World) Tj ET\n\
+            q 0 0.5 1 0 k 300 600 m 400 700 l 400 600 l h f Q\n\
+            BT /F1 12 Tf 60 500 Td (Alone) Tj ET\n";
+        let widths = vec!["600"; 95].join(" ");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".to_string(),
+            "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 595 842] /Contents 4 0 R \
+             /Resources << /Font << /F1 5 0 R >> >> >>"
+                .to_string(),
+            format!("<< /Length {} >>\nstream\n{content}endstream", content.len()),
+            format!(
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Courier /FirstChar 32 \
+                 /LastChar 126 /Widths [{widths}] >>"
+            ),
+        ];
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = Vec::new();
+        for (i, body) in objects.iter().enumerate() {
+            offsets.push(pdf.len());
+            pdf.extend(format!("{} 0 obj\n{body}\nendobj\n", i + 1).into_bytes());
+        }
+        let xref = pdf.len();
+        pdf.extend(format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1).into_bytes());
+        for o in offsets {
+            pdf.extend(format!("{o:010} 00000 n \n").into_bytes());
+        }
+        pdf.extend(
+            format!("trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n", objects.len() + 1)
+                .into_bytes(),
+        );
+        let dir = std::env::temp_dir().join("telos-edit-glue");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(name);
+        std::fs::write(&path, pdf).unwrap();
+        path
+    }
+
+    fn work(id: u32) -> PathBuf {
+        REGISTRY.lock().unwrap().docs[&id].work().clone()
+    }
+
+    #[test]
+    fn edits_on_a_cmyk_page_only_touch_their_object() {
+        let r = renderer().unwrap();
+        let src = cmyk_fixture("glue.pdf");
+        let id = register(src.clone(), "t".into(), true, false, None).unwrap().id;
+        let before = r.page_objects(&src, 0).unwrap();
+        assert_eq!(before.len(), 5);
+
+        // Delete "Alone": the splice verifies; nothing else moves or recolours.
+        tauri::async_runtime::block_on(delete_page_object(id, 0, 4, "t".into())).unwrap();
+        let v1 = work(id);
+        assert_eq!(r.page_objects(&v1, 0).unwrap().len(), 4);
+        assert_eq!(r.pixels_changed_outside(&src, &v1, 0, &[before[4].bounds]).unwrap(), 0);
+
+        // A PDFium-only rewrite of this page must be refused, history intact.
+        let rev = REGISTRY.lock().unwrap().docs[&id].rev;
+        let refused = verified_edit(
+            id,
+            0,
+            Expect::Removed(3),
+            |_| Err(telos_core::doc::DocError::ContentEdit("forced".into())),
+            |r, s, d| r.delete_page_object(s, 0, 3, d).map_err(|e| e.to_string()),
+            "refused",
+        );
+        assert_eq!(refused, Err("refused".to_string()));
+        assert_eq!(REGISTRY.lock().unwrap().docs[&id].rev, rev);
+        assert_eq!(work(id), v1);
+
+        // Move the CMYK rectangle.
+        tauri::async_runtime::block_on(move_page_object(id, 0, 0, 20.0, -10.0, "t".into())).unwrap();
+        let moved = r.page_objects(&work(id), 0).unwrap();
+        let (b, a) = (before[0].bounds, moved[0].bounds);
+        assert!((a.0 - b.0 - 20.0).abs() < 0.5 && (a.1 - b.1 + 10.0).abs() < 0.5, "{b:?} → {a:?}");
+
+        // Edit "Hello" (chained to " World"): PDFium's in-place rewrite fails
+        // the pixel check here, so it is re-added and spliced out instead.
+        tauri::async_runtime::block_on(edit_text_object(id, 0, 1, "Howdy".into(), "t".into())).unwrap();
+        let after = r.page_objects(&work(id), 0).unwrap();
+        let texts: Vec<_> = after.iter().filter_map(|o| o.text.clone()).collect();
+        assert!(texts.iter().any(|t| t.contains("Howdy")), "{texts:?}");
+        assert!(!texts.iter().any(|t| t.contains("Hello")), "{texts:?}");
+        let world_before = before.iter().find(|o| o.text.as_deref() == Some(" World")).unwrap();
+        let world_after = after.iter().find(|o| o.text.as_deref() == Some(" World")).unwrap();
+        assert!((world_before.bounds.0 - world_after.bounds.0).abs() < 0.5, "World moved");
+
+        // Insert an image.
+        // 8x4 half-transparent blue PNG.
+        let png = decode_image_data("data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAEUlEQVR4nGNgYPjfgB/TXAEAMQgv4VDxICEAAAAASUVORK5CYII=").unwrap();
+        let n = r.page_objects(&work(id), 0).unwrap().len();
+        insert_image_bytes(id, 0, (100.0, 100.0, 80.0, 40.0), &png, 0.0).unwrap();
+        let last = r.page_objects(&work(id), 0).unwrap();
+        assert_eq!(last.len(), n + 1);
+        assert_eq!(last.last().unwrap().kind, "image");
+    }
+
+    #[test]
+    fn restyle_and_styled_text_keep_the_page() {
+        let r = renderer().unwrap();
+        let src = cmyk_fixture("styled.pdf");
+        let id = register(src.clone(), "t".into(), true, false, None).unwrap().id;
+        let before = r.page_objects(&src, 0).unwrap();
+        let alone = before.iter().find(|o| o.text.as_deref() == Some("Alone")).unwrap();
+        let style = |like: u32| TextStyleArg {
+            font: "match".into(),
+            like_index: Some(like),
+            size: 14.0,
+            rgb: (200, 0, 0),
+            bold: true,
+            italic: false,
+            underline: true,
+            align: "center".into(),
+        };
+        // Restyle "Alone" in place: red, bold, underlined, same font.
+        let res = tauri::async_runtime::block_on(restyle_text_object(id, 0, alone.index, "Filled".into(), style(alone.index), "t".into()))
+            .unwrap();
+        assert!(!res.fell_back);
+        let after = r.page_objects(&work(id), 0).unwrap();
+        assert!(!after.iter().any(|o| o.text.as_deref() == Some("Alone")));
+        let filled = after.iter().find(|o| o.text.as_deref() == Some("Filled")).unwrap();
+        let st = filled.style.as_ref().unwrap();
+        assert_eq!(st.rgb, (200, 0, 0));
+        assert!(st.font_name.contains("Courier"), "{}", st.font_name);
+        assert!((filled.bounds.0 - alone.bounds.0).abs() < 1.0, "starts where the old run did");
+        assert!(after.iter().any(|o| o.kind == "path" && o.bounds.3 < 3.0), "underline drawn");
+
+        // Add a styled two-line block.
+        let res = tauri::async_runtime::block_on(add_styled_text(id, 0, 300.0, 300.0, "One\nTwo three".into(), style(0), "t".into()))
+            .unwrap();
+        assert!(!res.fell_back);
+        let last = r.page_objects(&work(id), 0).unwrap();
+        let one = last.iter().find(|o| o.text.as_deref() == Some("One")).unwrap();
+        let two = last.iter().find(|o| o.text.as_deref() == Some("Two three")).unwrap();
+        // Centred: the shorter line sits inside the longer one's span.
+        assert!(one.bounds.0 > two.bounds.0 + 5.0, "{:?} vs {:?}", one.bounds, two.bounds);
+        assert!(one.bounds.1 > two.bounds.1, "lines flow down");
+    }
 }

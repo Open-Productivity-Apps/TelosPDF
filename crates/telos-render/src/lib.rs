@@ -56,15 +56,19 @@ fn candidate_lib_dirs() -> Vec<PathBuf> {
     if let Ok(dir) = std::env::var("TELOS_PDFIUM_PATH") {
         dirs.push(PathBuf::from(dir));
     }
-    // Walk up from this crate (dev/test) and from the current exe (packaged)
-    // looking for the workspace-level .pdfium directory.
-    let mut roots = vec![PathBuf::from(env!("CARGO_MANIFEST_DIR"))];
+    // Walk up from the current exe (packaged, and target/ in dev/test) looking
+    // for the .pdfium directory. The exe comes first so an installed app always
+    // loads its bundled copy: this crate's compile-time path can still exist on
+    // the machine that built it, and under ~/Documents loading from it blocks
+    // on a macOS permission prompt.
+    let mut roots = Vec::new();
     if let Ok(exe) = std::env::current_exe() {
         roots.push(exe);
     }
     if let Ok(cwd) = std::env::current_dir() {
         roots.push(cwd);
     }
+    roots.push(PathBuf::from(env!("CARGO_MANIFEST_DIR")));
     for root in roots {
         let mut cur: Option<&std::path::Path> = Some(root.as_path());
         while let Some(dir) = cur {
@@ -96,6 +100,57 @@ pub struct PageObjectInfo {
     pub bounds: (f32, f32, f32, f32),
     /// Text content for text objects.
     pub text: Option<String>,
+    /// How a text object looks (Edit-PDF formatting bar starts from it).
+    pub style: Option<TextObjectStyle>,
+}
+
+/// The look of an existing text object.
+#[derive(Debug, Clone)]
+pub struct TextObjectStyle {
+    /// Effective size in points (font size × the run's vertical scale).
+    pub size: f32,
+    /// Fill colour as PDFium resolves it (CMYK/ICC come back as RGB).
+    pub rgb: (u8, u8, u8),
+    pub bold: bool,
+    pub italic: bool,
+    pub font_name: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextAlign {
+    Left,
+    Center,
+    Right,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TextFamily {
+    /// The font of text object N on the page ("match the document").
+    Like(u32),
+    Helvetica,
+    Times,
+    Courier,
+}
+
+/// Style for text added through Edit PDF.
+#[derive(Debug, Clone)]
+pub struct NewTextStyle {
+    pub family: TextFamily,
+    pub size: f32,
+    pub rgb: (u8, u8, u8),
+    pub bold: bool,
+    pub italic: bool,
+    pub underline: bool,
+    pub align: TextAlign,
+}
+
+/// Where added text starts.
+#[derive(Debug, Clone, Copy)]
+pub enum TextPlacement {
+    /// Left end of the first line's baseline, PDF points.
+    Baseline { x: f32, y: f32 },
+    /// Where text object N starts (its origin), to restyle it in place.
+    AtObject(u32),
 }
 
 /// One positioned text run for the selectable text layer.
@@ -104,6 +159,83 @@ pub struct TextSegmentInfo {
     /// (x, y, width, height) in PDF points, origin bottom-left.
     pub bounds: (f32, f32, f32, f32),
     pub text: String,
+}
+
+/// One word for the selectable text layer.
+#[derive(Debug, Clone)]
+pub struct TextWordInfo {
+    /// (x, y, width, height) in PDF points, origin bottom-left. `y` and
+    /// `height` span the whole line, so highlights along a line stay level.
+    pub bounds: (f32, f32, f32, f32),
+    pub text: String,
+    /// Which line of the page this word sits on.
+    pub line: u32,
+}
+
+/// One positioned character of page text.
+struct Glyph {
+    ch: char,
+    left: f32,
+    right: f32,
+    bottom: f32,
+    top: f32,
+}
+
+/// Group page characters, in reading order, into words and lines. `None`
+/// marks a word break (whitespace).
+fn group_words(glyphs: impl IntoIterator<Item = Option<Glyph>>) -> Vec<TextWordInfo> {
+    let mut words: Vec<TextWordInfo> = Vec::new();
+    // (bottom, top) of each line so far.
+    let mut lines: Vec<(f32, f32)> = Vec::new();
+    let mut word_open = false;
+    for glyph in glyphs {
+        let Some(glyph) = glyph else {
+            word_open = false;
+            continue;
+        };
+        let height = glyph.top - glyph.bottom;
+        match lines.last_mut() {
+            Some((bottom, top))
+                if top.min(glyph.top) - bottom.max(glyph.bottom)
+                    >= 0.5 * height.min(*top - *bottom) =>
+            {
+                *bottom = bottom.min(glyph.bottom);
+                *top = top.max(glyph.top);
+            }
+            _ => {
+                lines.push((glyph.bottom, glyph.top));
+                word_open = false;
+            }
+        }
+        // Text positioned apart is two words even without a space character
+        // (common in tables). Measured on both sides for right-to-left runs.
+        if let Some(word) = words.last().filter(|_| word_open) {
+            let (left, right) = (word.bounds.0, word.bounds.0 + word.bounds.2);
+            word_open = (glyph.left - right).max(left - glyph.right) <= 0.25 * height;
+        }
+        match words.last_mut().filter(|_| word_open) {
+            Some(word) => {
+                let right = (word.bounds.0 + word.bounds.2).max(glyph.right);
+                word.bounds.0 = word.bounds.0.min(glyph.left);
+                word.bounds.2 = right - word.bounds.0;
+                word.text.push(glyph.ch);
+            }
+            None => {
+                words.push(TextWordInfo {
+                    bounds: (glyph.left, 0.0, glyph.right - glyph.left, 0.0),
+                    text: glyph.ch.to_string(),
+                    line: lines.len() as u32 - 1,
+                });
+                word_open = true;
+            }
+        }
+    }
+    for word in &mut words {
+        let (bottom, top) = lines[word.line as usize];
+        word.bounds.1 = bottom;
+        word.bounds.3 = top - bottom;
+    }
+    words
 }
 
 /// One interactive form field (Fill & Sign overlay).
@@ -223,6 +355,12 @@ impl Renderer {
             cache.truncate(DOC_CACHE_CAPACITY);
         }
         f(&mut cache[0].1)
+    }
+
+    /// Drop a file from the caches — for scratch files that get deleted or
+    /// whose name a later attempt reuses.
+    pub fn forget(&self, path: &std::path::Path) {
+        self.evict(path);
     }
 
     /// Drop a path from the caches (mutations invalidate their source file).
@@ -371,27 +509,54 @@ impl Renderer {
         })
     }
 
-    /// Enumerate the page objects of one page (Edit-PDF overlay).
+    /// Enumerate the page objects of one page (Edit-PDF overlay), with each
+    /// text run's words and style.
     pub fn page_objects(
         &self,
         pdf_path: &std::path::Path,
         page_index: u32,
     ) -> Result<Vec<PageObjectInfo>, RenderError> {
+        self.list_objects(pdf_path, page_index, true)
+    }
+
+    /// Kinds and bounds only — what edit verification compares. Skips text
+    /// extraction, which is most of the cost of `page_objects`.
+    pub fn page_object_shapes(
+        &self,
+        pdf_path: &std::path::Path,
+        page_index: u32,
+    ) -> Result<Vec<PageObjectInfo>, RenderError> {
+        self.list_objects(pdf_path, page_index, false)
+    }
+
+    fn list_objects(
+        &self,
+        pdf_path: &std::path::Path,
+        page_index: u32,
+        detail: bool,
+    ) -> Result<Vec<PageObjectInfo>, RenderError> {
         let _guard = self.lock();
         self.with_doc(pdf_path, |doc| {
             let page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
+            // One text page for the whole listing: `PdfPageTextObject::text()`
+            // loads a fresh one per call, which made a 190-run form take
+            // half a second to list.
+            let text_page = if detail { Some(page.text()?) } else { None };
             let mut out = Vec::new();
             for (i, object) in page.objects().iter().enumerate() {
                 let Ok(bounds) = object.bounds() else {
                     continue;
                 };
-                let (kind, text) = match &object {
-                    PdfPageObject::Text(t) => ("text", Some(t.text())),
-                    PdfPageObject::Image(_) => ("image", None),
-                    PdfPageObject::Path(_) => ("path", None),
-                    PdfPageObject::Shading(_) => ("shading", None),
-                    PdfPageObject::XObjectForm(_) => ("form", None),
-                    _ => ("unknown", None),
+                let (kind, text, style) = match &object {
+                    PdfPageObject::Text(t) => match &text_page {
+                        Some(tp) => ("text", Some(tp.for_object(t)), Some(text_style(t))),
+                        None => ("text", None, None),
+                    },
+                    PdfPageObject::Image(_) => ("image", None, None),
+                    PdfPageObject::Path(_) => ("path", None, None),
+                    PdfPageObject::Shading(_) => ("shading", None, None),
+                    PdfPageObject::XObjectForm(_) => ("form", None, None),
+                    _ => ("unknown", None, None),
                 };
                 let left = bounds.left().value;
                 let bottom = bounds.bottom().value;
@@ -405,6 +570,7 @@ impl Renderer {
                         bounds.top().value - bottom,
                     ),
                     text,
+                    style,
                 });
             }
             Ok(out)
@@ -578,6 +744,41 @@ impl Renderer {
         })
     }
 
+    /// Page text as positioned words, for the viewer's selection layer.
+    pub fn text_words(
+        &self,
+        pdf_path: &std::path::Path,
+        page_index: u32,
+    ) -> Result<Vec<TextWordInfo>, RenderError> {
+        let _guard = self.lock();
+        self.with_doc(pdf_path, |doc| {
+            let page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
+            let text = page.text()?;
+            let chars = text.chars();
+            Ok(group_words(chars.iter().map(|c| {
+                // PDFium reports a line-end hyphen with a private code point.
+                let ch = if c.is_hyphen().unwrap_or(false) {
+                    '-'
+                } else {
+                    c.unicode_char()?
+                };
+                let generated = ch != '-' && c.is_generated().unwrap_or(false);
+                if generated || ch.is_whitespace() || ch.is_control() {
+                    return None;
+                }
+                let bounds = c.loose_bounds().ok()?;
+                let (bottom, top) = (bounds.bottom().value, bounds.top().value);
+                (top > bottom).then(|| Glyph {
+                    ch,
+                    left: bounds.left().value,
+                    right: bounds.right().value,
+                    bottom,
+                    top,
+                })
+            })))
+        })
+    }
+
     /// Search the whole document. Case-insensitive unless `match_case`;
     /// capped at 2000 hits to bound worst-case documents.
     pub fn search(
@@ -669,62 +870,6 @@ impl Renderer {
         doc.save_to_file(dest)?;
         self.evict(src);
         Ok(())
-    }
-
-    /// Downsample oversized images in place (PDFium pass of Compress).
-    /// Images whose pixel density exceeds `target_dpi` for their displayed
-    /// size are resized. Returns how many images were downsampled.
-    pub fn downsample_images(
-        &self,
-        src: &std::path::Path,
-        target_dpi: u32,
-        dest: &std::path::Path,
-    ) -> Result<u32, RenderError> {
-        let _guard = self.lock();
-        let doc = self.pdfium.load_pdf_from_file(src, None)?;
-        let mut changed = 0u32;
-        for mut page in doc.pages().iter() {
-            let mut any = false;
-            let objects = page.objects_mut();
-            for index in 0..objects.len() {
-                let Ok(mut object) = objects.get(index) else {
-                    continue;
-                };
-                let PdfPageObject::Image(image_object) = &mut object else {
-                    continue;
-                };
-                let Ok(bounds) = image_object.bounds() else {
-                    continue;
-                };
-                // Displayed size in points → pixel budget at target DPI.
-                let width_pt = bounds.right().value - bounds.left().value;
-                let height_pt = bounds.top().value - bounds.bottom().value;
-                if width_pt <= 1.0 || height_pt <= 1.0 {
-                    continue;
-                }
-                let budget_w = (width_pt / 72.0 * target_dpi as f32).ceil() as u32;
-                let budget_h = (height_pt / 72.0 * target_dpi as f32).ceil() as u32;
-                let Ok(raw) = image_object.get_raw_image() else {
-                    continue;
-                };
-                // Only shrink when clearly oversized (30% headroom avoids
-                // requality churn for marginal wins).
-                if raw.width() * 10 <= budget_w * 13 || raw.height() * 10 <= budget_h * 13 {
-                    continue;
-                }
-                let resized = raw.thumbnail(budget_w.max(1), budget_h.max(1));
-                if image_object.set_image(&resized).is_ok() {
-                    changed += 1;
-                    any = true;
-                }
-            }
-            if any {
-                page.regenerate_content()?;
-            }
-        }
-        doc.save_to_file(dest)?;
-        self.evict(src);
-        Ok(changed)
     }
 
     /// Form fields on one page (Fill & Sign overlay).
@@ -838,7 +983,8 @@ impl Renderer {
 
     /// Place an image (PNG/JPEG bytes) on a page — signatures & stamps.
     /// (x, y) is the bottom-left target in points; width in points, aspect
-    /// preserved.
+    /// preserved; turned `rotation_deg` clockwise about the box's centre.
+    #[allow(clippy::too_many_arguments)]
     pub fn add_image_object(
         &self,
         src: &std::path::Path,
@@ -847,6 +993,7 @@ impl Renderer {
         y: f32,
         width_pt: f32,
         image_bytes: &[u8],
+        rotation_deg: f32,
         dest: &std::path::Path,
     ) -> Result<(), RenderError> {
         let decoded = image::load_from_memory(image_bytes)?;
@@ -855,9 +1002,15 @@ impl Renderer {
         self.with_doc(src, |doc| {
             let mut page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
             let mut object = PdfPageImageObject::new(doc, &decoded)?;
-            // A fresh image object is 1x1pt; scale to the target box.
-            object.scale(width_pt.max(8.0), (width_pt * aspect).max(8.0))?;
-            object.translate(PdfPoints::new(x), PdfPoints::new(y))?;
+            // A fresh image object is 1x1pt; scale to the target box, centre
+            // it on the origin, rotate, then move the centre into place.
+            let (w, h) = (width_pt.max(8.0), (width_pt * aspect).max(8.0));
+            object.scale(w, h)?;
+            object.translate(PdfPoints::new(-w / 2.0), PdfPoints::new(-h / 2.0))?;
+            if rotation_deg != 0.0 {
+                object.rotate_clockwise_degrees(rotation_deg)?;
+            }
+            object.translate(PdfPoints::new(x + w / 2.0), PdfPoints::new(y + h / 2.0))?;
             page.objects_mut().add_image_object(object)?;
             page.regenerate_content()?;
             doc.save_to_file(dest)?;
@@ -1340,6 +1493,307 @@ impl Renderer {
         Ok(())
     }
 
+    /// Count pixels that differ between page `page_index` of `a` and `b`,
+    /// ignoring `regions` ((x, y, w, h) PDF points, bottom-left origin) plus a
+    /// small margin. Edits use it to prove they changed nothing but the
+    /// object they meant to: PDFium's content regeneration can silently
+    /// repaint the rest of a page (CMYK fills come back black).
+    pub fn pixels_changed_outside(
+        &self,
+        a: &std::path::Path,
+        b: &std::path::Path,
+        page_index: u32,
+        regions: &[(f32, f32, f32, f32)],
+    ) -> Result<usize, RenderError> {
+        const WIDTH: i32 = 900;
+        let _guard = self.lock();
+        let render = |path: &std::path::Path| {
+            self.with_doc(path, |doc| {
+                let page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
+                let config = PdfRenderConfig::new()
+                    .set_target_width(WIDTH)
+                    .render_form_data(true);
+                let img = page.render_with_config(&config)?.as_image()?.into_rgba8();
+                let mut boxes = Vec::with_capacity(regions.len());
+                for &(x, y, w, h) in regions {
+                    let (mut x0, mut y0, mut x1, mut y1) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
+                    for (cx, cy) in [(x, y), (x + w, y), (x, y + h), (x + w, y + h)] {
+                        let (px, py) =
+                            page.points_to_pixels(PdfPoints::new(cx), PdfPoints::new(cy), &config)?;
+                        x0 = x0.min(px as i32);
+                        y0 = y0.min(py as i32);
+                        x1 = x1.max(px as i32);
+                        y1 = y1.max(py as i32);
+                    }
+                    boxes.push((x0 - 4, y0 - 4, x1 + 4, y1 + 4));
+                }
+                Ok((img, boxes))
+            })
+        };
+        let (before, boxes) = render(a)?;
+        let (after, _) = render(b)?;
+        if before.dimensions() != after.dimensions() {
+            return Ok(usize::MAX);
+        }
+        let on_white = |p: &image::Rgba<u8>| {
+            let a = p[3] as i32;
+            [0, 1, 2].map(|c| (p[c] as i32 * a + 255 * (255 - a)) / 255)
+        };
+        let mut changed = 0;
+        for (x, y, pa) in before.enumerate_pixels() {
+            let (xi, yi) = (x as i32, y as i32);
+            if boxes.iter().any(|&(x0, y0, x1, y1)| xi >= x0 && xi <= x1 && yi >= y0 && yi <= y1) {
+                continue;
+            }
+            let (ca, cb) = (on_white(pa), on_white(after.get_pixel(x, y)));
+            if (0..3).any(|c| (ca[c] - cb[c]).abs() > 40) {
+                changed += 1;
+            }
+        }
+        Ok(changed)
+    }
+
+    /// Add a block of styled text (Edit PDF → Add text, or a restyled run).
+    /// Lines flow down from the placement; alignment is within the widest
+    /// line. With `TextFamily::Like`, the document's own font is used, faux
+    /// bold (fill + stroke) and faux italic (skew) stand in for variants it
+    /// doesn't have, and any line the font can't spell (an embedded subset
+    /// missing glyphs) falls back to Helvetica. Returns whether that
+    /// happened. Add-only: PDFium writes a new content stream and leaves the
+    /// rest of the page alone.
+    pub fn add_styled_text(
+        &self,
+        src: &std::path::Path,
+        page_index: u32,
+        place: TextPlacement,
+        text: &str,
+        style: &NewTextStyle,
+        dest: &std::path::Path,
+    ) -> Result<bool, RenderError> {
+        let _guard = self.lock();
+        let fell_back = self.with_doc(src, |doc| {
+            let standard = |doc: &mut PdfDocument<'static>, family: TextFamily| {
+                let f = doc.fonts_mut();
+                match (family, style.bold, style.italic) {
+                    (TextFamily::Times, false, false) => f.times_roman(),
+                    (TextFamily::Times, true, false) => f.times_bold(),
+                    (TextFamily::Times, false, true) => f.times_italic(),
+                    (TextFamily::Times, true, true) => f.times_bold_italic(),
+                    (TextFamily::Courier, false, false) => f.courier(),
+                    (TextFamily::Courier, true, false) => f.courier_bold(),
+                    (TextFamily::Courier, false, true) => f.courier_oblique(),
+                    (TextFamily::Courier, true, true) => f.courier_bold_oblique(),
+                    (_, false, false) => f.helvetica(),
+                    (_, true, false) => f.helvetica_bold(),
+                    (_, false, true) => f.helvetica_oblique(),
+                    (_, true, true) => f.helvetica_bold_oblique(),
+                }
+            };
+            let helvetica = standard(doc, TextFamily::Helvetica);
+            let chosen = standard(doc, style.family);
+            let size = style.size.clamp(4.0, 144.0);
+            let color = PdfColor::new(style.rgb.0, style.rgb.1, style.rgb.2, 255);
+            let mut page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
+            // "Match the document": the clicked run's font first, then the
+            // other embedded fonts of its family, closest weight first. Forms
+            // embed only the letters they use, so a sibling (Regular vs
+            // Semibold) often has the digits or capitals the first lacks.
+            let (likes, (x0, y0)) = {
+                let objects = page.objects();
+                let mut likes: Vec<(String, PdfFontToken)> = Vec::new();
+                if let TextFamily::Like(i) = style.family {
+                    if let PdfPageObject::Text(t) = &objects.get(i as usize)? {
+                        let font = t.font();
+                        let family = font_family(&font.name());
+                        likes.push((font.name(), font.token()));
+                        for object in objects.iter() {
+                            if let PdfPageObject::Text(t) = &object {
+                                let font = t.font();
+                                let name = font.name();
+                                if font_family(&name) == family && !likes.iter().any(|(n, _)| *n == name) {
+                                    likes.push((name, font.token()));
+                                }
+                            }
+                        }
+                        let wanted = if style.bold { 700 } else { 400 };
+                        likes[1..].sort_by_key(|(n, _)| (font_weight(n) - wanted).abs());
+                    }
+                }
+                let origin = match place {
+                    TextPlacement::Baseline { x, y } => (x, y),
+                    TextPlacement::AtObject(i) => {
+                        let m = objects.get(i as usize)?.matrix()?;
+                        (m.e(), m.f())
+                    }
+                };
+                (likes, origin)
+            };
+
+            let cleaned = text.replace('\r', "");
+            let lines: Vec<&str> = cleaned.split('\n').map(str::trim_end).collect();
+            let squash = |s: &str| s.chars().filter(|c| !c.is_whitespace()).collect::<String>();
+
+            // Which lines can the document's font actually spell? Attach a
+            // probe, read it back, detach it (never regenerated, so nothing
+            // else is touched; leaked rather than destroyed — see
+            // delete_page_object).
+            let mut fell_back = false;
+            // (font, is the document's, its name) per line.
+            let mut fonts: Vec<(PdfFontToken, bool, String)> = Vec::with_capacity(lines.len());
+            for line in &lines {
+                let mut font = (chosen, false, String::new());
+                if !likes.is_empty() {
+                    font = (helvetica, false, String::new());
+                    if line.trim().is_empty() {
+                        font = (likes[0].1, true, likes[0].0.clone());
+                    } else {
+                        for (name, token) in &likes {
+                            let probe = PdfPageTextObject::new(doc, *line, *token, PdfPoints::new(size))?;
+                            let attached = page.objects_mut().add_text_object(probe)?;
+                            let back = match &attached {
+                                PdfPageObject::Text(t) => t.text(),
+                                _ => String::new(),
+                            };
+                            drop(attached);
+                            let last = page.objects().len().saturating_sub(1);
+                            std::mem::forget(page.objects_mut().remove_object_at_index(last)?);
+                            if squash(&back) == squash(line) {
+                                font = (*token, true, name.clone());
+                                break;
+                            }
+                        }
+                        fell_back |= !font.1;
+                    }
+                }
+                fonts.push(font);
+            }
+
+            let line_h = size * 1.25;
+            let mut built = Vec::new();
+            for (i, line) in lines.iter().enumerate() {
+                if line.trim().is_empty() {
+                    continue;
+                }
+                let (token, document_font, ref name) = fonts[i];
+                // Faux styles only where the chosen face doesn't already have
+                // them (Myriad Bold needs no extra stroke).
+                let faux_italic = document_font && style.italic && !is_italic_name(name);
+                let faux_bold = document_font && style.bold && font_weight(name) < 600;
+                let mut object = PdfPageTextObject::new(doc, *line, token, PdfPoints::new(size))?;
+                if faux_italic {
+                    // ~12° slant; a fresh object sits at identity.
+                    object.apply_matrix(PdfMatrix::new(1.0, 0.0, 0.21, 1.0, 0.0, 0.0))?;
+                }
+                object.set_fill_color(color)?;
+                if faux_bold {
+                    object.set_render_mode(PdfPageTextRenderMode::FilledThenStroked)?;
+                    object.set_stroke_color(color)?;
+                    object.set_stroke_width(PdfPoints::new(size * 0.035))?;
+                }
+                let y = y0 - line_h * i as f32;
+                object.translate(PdfPoints::new(x0), PdfPoints::new(y))?;
+                let width = object.bounds().map(|b| b.width().value).unwrap_or(0.0);
+                built.push((object, width, y));
+            }
+            let block = built.iter().map(|b| b.1).fold(0.0_f32, f32::max);
+            for (mut object, width, y) in built {
+                let dx = match style.align {
+                    TextAlign::Left => 0.0,
+                    TextAlign::Center => (block - width) / 2.0,
+                    TextAlign::Right => block - width,
+                };
+                if dx != 0.0 {
+                    object.translate(PdfPoints::new(dx), PdfPoints::new(0.0))?;
+                }
+                page.objects_mut().add_text_object(object)?;
+                if style.underline && width > 0.0 {
+                    let uy = y - size * 0.12;
+                    let rule = PdfPagePathObject::new_line(
+                        doc,
+                        PdfPoints::new(x0 + dx),
+                        PdfPoints::new(uy),
+                        PdfPoints::new(x0 + dx + width),
+                        PdfPoints::new(uy),
+                        color,
+                        PdfPoints::new((size * 0.06).max(0.5)),
+                    )?;
+                    page.objects_mut().add_path_object(rule)?;
+                }
+            }
+            page.regenerate_content()?;
+            doc.save_to_file(dest)?;
+            Ok(fell_back)
+        })?;
+        self.evict(src);
+        Ok(fell_back)
+    }
+
+    /// Add new text objects that copy text object `object_index`'s font,
+    /// size, matrix, colours and render mode — one per line, stacked down —
+    /// leaving the original untouched. Paired with a surgical delete of the
+    /// original, this edits text without PDFium rewriting the page.
+    pub fn add_text_like(
+        &self,
+        src: &std::path::Path,
+        page_index: u32,
+        object_index: u32,
+        lines: &[&str],
+        dest: &std::path::Path,
+    ) -> Result<(), RenderError> {
+        let _guard = self.lock();
+        self.with_doc(src, |doc| {
+            let mut page = doc.pages().get(page_index.min(i32::MAX as u32) as i32)?;
+            let (font, size, m, fill, stroke, mode) = {
+                let object = page
+                    .objects()
+                    .get(object_index as usize)
+                    .map_err(RenderError::Pdfium)?;
+                match &object {
+                    PdfPageObject::Text(t) => (
+                        t.font().token(),
+                        t.unscaled_font_size(),
+                        t.matrix()?,
+                        t.fill_color().ok(),
+                        t.stroke_color().ok(),
+                        t.render_mode(),
+                    ),
+                    _ => return Err(RenderError::NotATextObject),
+                }
+            };
+            let step = if size.value > 1.0 { size.value * 1.25 } else { 14.0 };
+            for (i, line) in lines.iter().enumerate() {
+                if line.is_empty() {
+                    continue;
+                }
+                let mut object = PdfPageTextObject::new(doc, *line, font, size)?;
+                // Down one line in the run's own text space.
+                let k = step * i as f32;
+                // A fresh object sits at identity, so applying = setting.
+                object.apply_matrix(PdfMatrix::new(
+                    m.a(),
+                    m.b(),
+                    m.c(),
+                    m.d(),
+                    m.e() - k * m.c(),
+                    m.f() - k * m.d(),
+                ))?;
+                if let Some(c) = fill {
+                    object.set_fill_color(c)?;
+                }
+                if let Some(c) = stroke {
+                    object.set_stroke_color(c)?;
+                }
+                object.set_render_mode(mode)?;
+                page.objects_mut().add_text_object(object)?;
+            }
+            page.regenerate_content()?;
+            doc.save_to_file(dest)?;
+            Ok(())
+        })?;
+        self.evict(src);
+        Ok(())
+    }
+
     /// Replace an image object's bitmap with an image file, writing the
     /// result to `dest`. The object keeps its position and size.
     pub fn replace_image_object(
@@ -1385,4 +1839,135 @@ impl Renderer {
                 .collect())
         })
     }
+}
+
+#[cfg(test)]
+mod word_tests {
+    use super::{Glyph, group_words};
+
+    /// `text` set left to right from `left`, one 6pt cell per character;
+    /// spaces come through as word breaks.
+    fn run(text: &str, left: f32, bottom: f32) -> Vec<Option<Glyph>> {
+        text.chars()
+            .enumerate()
+            .map(|(i, ch)| {
+                let left = left + i as f32 * 6.0;
+                (ch != ' ').then_some(Glyph {
+                    ch,
+                    left,
+                    right: left + 6.0,
+                    bottom,
+                    top: bottom + 12.0,
+                })
+            })
+            .collect()
+    }
+
+    fn texts(words: &[super::TextWordInfo]) -> Vec<(&str, u32)> {
+        words.iter().map(|w| (w.text.as_str(), w.line)).collect()
+    }
+
+    #[test]
+    fn splits_words_on_spaces_and_lines_on_height() {
+        let mut glyphs = run("one two", 10.0, 700.0);
+        glyphs.extend(run("three", 10.0, 680.0));
+        let words = group_words(glyphs);
+        assert_eq!(texts(&words), [("one", 0), ("two", 0), ("three", 1)]);
+        assert_eq!(words[1].bounds, (34.0, 700.0, 18.0, 12.0));
+    }
+
+    #[test]
+    fn splits_columns_that_have_no_space_between_them() {
+        let mut glyphs = run("left", 10.0, 700.0);
+        glyphs.extend(run("right", 200.0, 700.0));
+        assert_eq!(texts(&group_words(glyphs)), [("left", 0), ("right", 0)]);
+    }
+
+    #[test]
+    fn superscript_stays_on_its_line_and_levels_the_highlight() {
+        let mut glyphs = run("area", 10.0, 700.0);
+        glyphs.push(Some(Glyph {
+            ch: '2',
+            left: 34.0,
+            right: 38.0,
+            bottom: 706.0,
+            top: 714.0,
+        }));
+        glyphs.extend(run(" next", 38.0, 700.0));
+        let words = group_words(glyphs);
+        assert_eq!(texts(&words), [("area2", 0), ("next", 0)]);
+        assert_eq!(words[1].bounds.1, 700.0);
+        assert_eq!(words[1].bounds.3, 14.0);
+    }
+
+    #[test]
+    fn right_to_left_runs_stay_one_word() {
+        let glyphs = (0..4).map(|i| {
+            let right = 100.0 - i as f32 * 6.0;
+            Some(Glyph {
+                ch: 'א',
+                left: right - 6.0,
+                right,
+                bottom: 700.0,
+                top: 712.0,
+            })
+        });
+        let words = group_words(glyphs);
+        assert_eq!(words.len(), 1);
+        assert_eq!(words[0].bounds.0, 76.0);
+        assert_eq!(words[0].bounds.2, 24.0);
+    }
+}
+
+/// Size, colour and weight of a text run, for the formatting bar.
+fn text_style(t: &PdfPageTextObject) -> TextObjectStyle {
+    let font = t.font();
+    let name = font.name();
+    let lower = name.to_ascii_lowercase();
+    let heavy = matches!(
+        font.weight(),
+        Ok(PdfFontWeight::Weight600
+            | PdfFontWeight::Weight700Bold
+            | PdfFontWeight::Weight800
+            | PdfFontWeight::Weight900)
+    );
+    let rgb = t.fill_color().map(|c| (c.red(), c.green(), c.blue())).unwrap_or((0, 0, 0));
+    TextObjectStyle {
+        size: t.scaled_font_size().value,
+        rgb,
+        bold: heavy
+            || ["bold", "black", "heavy", "semibold"].iter().any(|w| lower.contains(w))
+            || t.render_mode() == PdfPageTextRenderMode::FilledThenStroked,
+        italic: font.is_italic() || lower.contains("italic") || lower.contains("oblique"),
+        font_name: name,
+    }
+}
+
+/// "ABCDEF+MyriadPro-Semibold" → "MyriadPro".
+fn font_family(name: &str) -> String {
+    let base = name.split_once('+').map_or(name, |(_, rest)| rest);
+    base.split(['-', ',']).next().unwrap_or(base).to_ascii_lowercase()
+}
+
+/// Weight implied by a font name (PostScript naming conventions).
+fn font_weight(name: &str) -> i32 {
+    let n = name.to_ascii_lowercase();
+    if n.contains("black") || n.contains("heavy") {
+        900
+    } else if n.contains("semibold") || n.contains("demi") {
+        600
+    } else if n.contains("bold") {
+        700
+    } else if n.contains("medium") {
+        500
+    } else if n.contains("light") || n.contains("thin") {
+        300
+    } else {
+        400
+    }
+}
+
+fn is_italic_name(name: &str) -> bool {
+    let n = name.to_ascii_lowercase();
+    n.contains("italic") || n.contains("oblique")
 }

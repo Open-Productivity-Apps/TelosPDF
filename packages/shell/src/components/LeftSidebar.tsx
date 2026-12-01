@@ -265,7 +265,7 @@ export default function LeftSidebar() {
             .removePassword(doc.info.id, doc.info.title)
             .then((info) => {
               app.updateInfo(info);
-              app.showToast(t("Password removed — Save As (Cmd+S) writes the unlocked file."));
+              app.showToast(`${t("Password removed — saved to")} ${info.path}`);
             })
             .catch((e) => showToast(String(e)));
         });
@@ -274,6 +274,14 @@ export default function LeftSidebar() {
         showToast(`${tool.label} ships in ${tool.phase} — see PLAN.md.`);
     }
   };
+
+  // Tools asked for from elsewhere (Cmd/Ctrl+P runs Print).
+  const toolRequest = useApp((s) => s.toolRequest);
+  useEffect(() => {
+    const tool = toolRequest && TOOLS.find((candidate) => candidate.id === toolRequest.id);
+    if (tool) run(tool);
+    // eslint-disable-next-line react-hooks/exhaustive-deps -- run only on a new request
+  }, [toolRequest]);
 
   const activeDoc = () => {
     const s = useApp.getState();
